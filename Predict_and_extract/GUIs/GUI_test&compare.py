@@ -1,18 +1,43 @@
-import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
-from keras.models import load_model
-from tensorflow.keras.preprocessing.image import ImageDataGenerator
-import numpy as np
-from sklearn.metrics import classification_report
 import os
 import pickle
-from datetime import datetime
-import time
 import threading
-from queue import Queue
-from typing import Tuple, Dict, Any
-from tensorflow.keras.applications.vgg16 import preprocess_input
+import time
+from datetime import datetime
 from glob import glob
+from queue import Empty, Queue
+from typing import Tuple, Dict, Any
+
+import numpy as np
+from PIL import Image
+from sklearn.metrics import (
+    accuracy_score, precision_score, recall_score, f1_score,
+    roc_curve, auc, roc_auc_score, classification_report,
+)
+
+try:
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+    from PIL import ImageTk
+except ImportError:
+    tk = None
+    ttk = None
+    filedialog = None
+    messagebox = None
+    Figure = None
+    FigureCanvasTkAgg = None
+    ImageTk = None
+
+
+def _import_keras():
+    from tensorflow.keras.applications.vgg16 import preprocess_input
+    from tensorflow.keras.models import load_model
+    try:
+        from tensorflow.keras.preprocessing.image import ImageDataGenerator
+    except ImportError:
+        from keras.src.legacy.preprocessing.image import ImageDataGenerator
+    return load_model, ImageDataGenerator, preprocess_input
 
 def predict_in_batches(model, dataset, total_samples: int, batch_size: int, progress_callback=None) -> Tuple[np.ndarray, np.ndarray]:
     """Efficiently predicts in batches, ensuring correct sizes."""
@@ -36,14 +61,17 @@ def predict_in_batches(model, dataset, total_samples: int, batch_size: int, prog
     min_len = min(len(predictions), len(true_labels)) if predictions.size and true_labels.size else 0
     return predictions[:min_len], true_labels[:min_len]
 
-def create_data_generator(directory: str, batch_size: int, preprocessing_function=preprocess_input, model_categorical=False, model_binary=False, rescale = False) -> ImageDataGenerator:
+def create_data_generator(directory: str, batch_size: int, preprocessing_function=None, model_categorical=False, model_binary=False, rescale = False):
     """Creates data generator with class_mode based on model type."""
+    _, ImageDataGenerator, default_preprocess = _import_keras()
+    if preprocessing_function is None:
+        preprocessing_function = default_preprocess
     class_mode = 'categorical' if model_categorical else 'binary' if model_binary else None
     if class_mode is None:
         raise ValueError("Model type (categorical or binary) must be specified.")
-    if rescale == False : 
+    if not rescale:
         datagen = ImageDataGenerator(preprocessing_function=preprocessing_function)
-    else : 
+    else:
         datagen = ImageDataGenerator(rescale=1./255)
     return datagen.flow_from_directory(directory, target_size=(224, 224), batch_size=batch_size, class_mode=class_mode, shuffle=False)
 
@@ -215,7 +243,12 @@ class ModelAnalysisGUI:
                 self.progress_bar['value'] = progress['percent']
                 self.status_label['text'] = progress['status']
                 self.time_label['text'] = progress.get('time_remaining', "")
-        except Queue.Empty:
+                if progress.get('done'):
+                    self.cancel_button['state'] = 'disabled'
+                    self.cancel_analysis = False
+                    if progress.get('update_results'):
+                        self.update_results()
+        except Empty:
             pass
         finally:
             self.root.after(100, self.check_progress_queue)
@@ -284,16 +317,19 @@ class ModelAnalysisGUI:
         if selected_file_index:
             image_path = os.path.join(self.test_dir, self.file_listbox.get(selected_file_index[0]))
             try:
-                img = tk.PhotoImage(file=image_path)
-                self.image_label.config(image=img)
+                pil_img = Image.open(image_path)
+                pil_img.thumbnail((300, 300))
+                img = ImageTk.PhotoImage(pil_img)
+                self.image_label.config(image=img, text="")
                 self.image_label.image = img
             except Exception as e:
-                self.image_label.config(text=f"Image error: {e}")
+                self.image_label.config(image="", text=f"Image error: {e}")
                 self.image_label.image = None
 
     def analysis_task(self):
         start_time = time.time()
         try:
+            load_model, _, _ = _import_keras()
             self.progress_queue.put({'percent': 0, 'status': "Loading model..."})
             model = load_model(self.model_path)
 
@@ -306,9 +342,11 @@ class ModelAnalysisGUI:
 
             self.progress_queue.put({'percent': 20, 'status': "Counting samples..."})
             total_samples = len(glob(os.path.join(self.test_dir, '*/*.*g')))
+            if total_samples == 0:
+                raise Exception("No image files found in test directory")
             if self.cancel_analysis: raise Exception("Analysis cancelled")
 
-            batch_size = min(int(self.batch_size_var.get()), total_samples)
+            batch_size = max(1, min(int(self.batch_size_var.get()), total_samples))
             self.progress_queue.put({'percent': 30, 'status': "Preparing data..."})
             test_ds = create_data_generator(self.test_dir, batch_size, model_categorical=self.model_categorical, model_binary=self.model_binary)
 
@@ -328,15 +366,12 @@ class ModelAnalysisGUI:
             self.current_predictions, self.current_true_labels, self.current_filenames = raw_predictions, true_labels, test_ds.filenames[:len(raw_predictions)]
 
             self.save_cache(self.get_cache_key(), predictions_data)
-            self.root.after(0, self.update_results)
-            self.progress_queue.put({'percent': 100, 'status': "Analysis finished!", 'time_remaining': ""})
+            self.progress_queue.put({'percent': 100, 'status': "Analysis finished!", 'time_remaining': "",
+                                     'done': True, 'update_results': True})
 
         except Exception as e:
-            self.progress_queue.put({'percent': 0, 'status': f"Error: {e}", 'time_remaining': ""})
+            self.progress_queue.put({'percent': 0, 'status': f"Error: {e}", 'time_remaining': "", 'done': True})
             print(f"Analysis error: {e}")
-        finally:
-            self.cancel_button['state'] = 'disabled'
-            self.cancel_analysis = False
 
     def save_misclassified_paths(self):
         filenames = self.file_listbox.get(0, tk.END)
@@ -355,16 +390,7 @@ class ModelAnalysisGUI:
                 messagebox.showerror("Error", f"Error saving paths: {e}")
 
 
-import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
-from matplotlib.figure import Figure
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-import numpy as np
-import os
-from datetime import datetime
-import pandas as pd
-from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, roc_curve, auc, roc_auc_score
-from keras.models import load_model
+# Redundant secondary imports removed (imported cleanly at module top).
 
 class ModelComparisonGUI:
     def __init__(self, root, parent_app):
@@ -646,6 +672,8 @@ def modify_main_class():
     ModelAnalysisGUI.__init__ = new_init
 
 if __name__ == "__main__":
+    if tk is None:
+        raise RuntimeError("tkinter is required to run the GUI")
     modify_main_class()
     root = tk.Tk()
     app = ModelAnalysisGUI(root)

@@ -1,11 +1,28 @@
-import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
-from keras.models import load_model
-from keras.preprocessing.image import ImageDataGenerator
+import os
 import numpy as np
 from sklearn.metrics import classification_report
-import os
-from PIL import Image, ImageTk
+from PIL import Image
+
+try:
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox
+    from PIL import ImageTk
+except ImportError:
+    tk = None
+    ttk = None
+    filedialog = None
+    messagebox = None
+    ImageTk = None
+
+
+def _import_keras():
+    from tensorflow.keras.models import load_model
+    try:
+        from tensorflow.keras.preprocessing.image import ImageDataGenerator
+    except ImportError:
+        from keras.src.legacy.preprocessing.image import ImageDataGenerator
+    return load_model, ImageDataGenerator
+
 
 class ModelAnalysisGUI:
     def __init__(self, root):
@@ -73,7 +90,7 @@ class ModelAnalysisGUI:
         
     def load_model_file(self):
         self.model_path = filedialog.askopenfilename(
-            filetypes=[("H5 files", "*.h5"), ("All files", "*.*")])
+            filetypes=[("Model files", "*.h5 *.keras"), ("All files", "*.*")])
         if self.model_path:
             self.model_btn.configure(text="Model Selected")
             
@@ -88,7 +105,7 @@ class ModelAnalysisGUI:
             return
             
         try:
-            # Load model
+            load_model, ImageDataGenerator = _import_keras()
             model = load_model(self.model_path)
             
             # Setup data generator
@@ -104,10 +121,13 @@ class ModelAnalysisGUI:
             # Get predictions
             y_pred = model.predict(test_ds)
             y_true = test_ds.classes
-            y_pred_classes = (y_pred > 0.5).astype(int).flatten()
+            if y_pred.ndim > 1 and y_pred.shape[1] > 1:
+                y_pred_classes = np.argmax(y_pred, axis=1)
+            else:
+                y_pred_classes = (y_pred > 0.5).astype(int).flatten()
             
             # Calculate metrics
-            report = classification_report(y_true, y_pred_classes)
+            report = classification_report(y_true, y_pred_classes, zero_division=0)
             self.metrics_text.delete(1.0, tk.END)
             self.metrics_text.insert(tk.END, report)
             
@@ -149,6 +169,8 @@ class ModelAnalysisGUI:
             messagebox.showerror("Error", f"Cannot load image: {str(e)}")
 
 if __name__ == "__main__":
+    if tk is None:
+        raise RuntimeError("tkinter is required to run the GUI")
     root = tk.Tk()
     app = ModelAnalysisGUI(root)
     root.mainloop()

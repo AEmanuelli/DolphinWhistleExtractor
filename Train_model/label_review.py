@@ -392,24 +392,36 @@ def read_records(path):
         for file in sorted(glob.glob(os.path.join(path, "**", "*.json"), recursive=True)):
             with open(file) as f:
                 doc = json.load(f)
-            data = doc.get("data", doc) if isinstance(doc, dict) else {}
+            if not isinstance(doc, dict):
+                continue
+            data = doc.get("data", doc)
+            if not isinstance(data, dict):
+                data = {}
             records.append(dict(data, id=doc.get("id") or os.path.splitext(os.path.basename(file))[0]))
         return records
     with open(path) as f:
         content = json.load(f)
-    return content["answers"] if isinstance(content, dict) else content
+    rows = content["answers"] if isinstance(content, dict) else content
+    return [r for r in rows if isinstance(r, dict)]
 
 
 def corrected_labels(labels, verdicts):
     """Flip the windows judged "label" (the label is wrong), keep "model", leave out the others."""
-    labels = np.array(labels, copy=True)
+    orig_labels = np.asarray(labels)
+    labels = np.array(orig_labels, copy=True)
     keep = np.ones(len(labels), bool)
-    counts = {"label": 0, "model": 0, "other": 0}
+    by_index = {}
     for record in verdicts:
+        if not isinstance(record, dict) or "id" not in record:
+            continue
         i = int(str(record["id"]).lstrip("v"))
         verdict = record.get("verdict", "")
+        if verdict or i not in by_index:
+            by_index[i] = verdict
+    counts = {"label": 0, "model": 0, "other": 0}
+    for i, verdict in by_index.items():
         if verdict == "label":
-            labels[i] = 1 - labels[i]
+            labels[i] = 1 - orig_labels[i]
         elif verdict != "model":
             keep[i] = False
         counts[verdict if verdict in ("label", "model") else "other"] += 1
@@ -458,7 +470,7 @@ def blind_agreement(key_rows, annotators, population=None):
             if population and source in population and definite:
                 entry["implied_label_errors"] = [round(x * population[source], 1) for x in (entry["rate"], low, high)]
             per_source[source] = entry
-        both = [b for b in answers if answers[b] in ("whistle", "noise")]
+        both = [b for b in answers if b in label_of and answers[b] in ("whistle", "noise")]
         per_source["kappa_with_dataset_label"] = cohen_kappa([answers[b] for b in both], [label_of[b] for b in both])
         report["annotators"][name] = per_source
     for a, b in itertools.combinations(sorted(annotators), 2):
@@ -495,7 +507,7 @@ def score_runs(run_dirs, cache_dir, device, batch_size=64):
         print(f"{run_dir}: validation accuracy {float(((scores >= 0.5) == (labels == 1)).mean()):.4f}")
 
 
-def score_keras(model_path, out_dir, cache_dir):
+def score_keras(model_path, out_dir, cache_dir, scale="raw"):
     """Validation scores of a Keras model of this repository (e.g. models/base_MobileNetV2.keras)."""
     import evaluate_models as em
     import utils
@@ -503,7 +515,7 @@ def score_keras(model_path, out_dir, cache_dir):
 
     images, labels, _ = em.load_examples(em.download_split("validation", cache_dir), "dataset", 0,
                                          utils.PAPER_SPECTROGRAM)
-    scores = em.predict(load_detector(model_path), images).astype(np.float32)
+    scores = em.predict(load_detector(model_path), images, scale=scale).astype(np.float32)
     os.makedirs(out_dir, exist_ok=True)
     np.save(os.path.join(out_dir, SCORES_FILE), scores)
     print(f"{model_path}: validation accuracy {float(((scores >= 0.5) == (labels == 1)).mean()):.4f}")
@@ -559,16 +571,21 @@ def main(argv=None):
     p = commands.add_parser("scores", help="Validation scores of runs trained before they were saved")
     p.add_argument("runs", nargs="*", default=[], help="Run folders holding best.pt")
     p.add_argument("--keras", help="A Keras model instead (writes <--out>/best_validation_scores.npy)")
-    p.add_argument("--out", help="Output folder for --keras")
+    p.add_argument("--scale", choices=("raw", "div255"), default="raw",
+                   help="Pixel scaling fed to a Keras model")
+    p.add_argument("--out", help="Output folder for --keras (default: runs/<model_name>)")
     p.add_argument("--device", default=None)
 
     args = parser.parse_args(argv)
     if args.command == "scores":
         if args.keras:
-            score_keras(args.keras, args.out or os.path.splitext(args.keras)[0], args.cache_dir)
-        else:
+            out_dir = args.out or os.path.join("runs", os.path.splitext(os.path.basename(args.keras))[0])
+            score_keras(args.keras, out_dir, args.cache_dir, scale=args.scale)
+        elif args.runs:
             import torch
             score_runs(args.runs, args.cache_dir, args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        else:
+            parser.error("Pass run folders or --keras MODEL_PATH")
         return 0
     if args.command == "agreement":
         with open(args.key) as f:
@@ -585,6 +602,7 @@ def main(argv=None):
         report = blind_agreement(key_rows, annotators, population)
         print(json.dumps(report, indent=1))
         if args.out:
+            os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
             with open(args.out, "w") as f:
                 json.dump(report, f, indent=1)
         return 0
@@ -605,6 +623,7 @@ def main(argv=None):
             print(f"Pairs of runs, common errors / smaller error set: min {min(overlaps):.2f}, "
                   f"median {np.median(overlaps):.2f}, max {max(overlaps):.2f}")
         if args.out:
+            os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
             np.save(args.out, result["core"])
         return 0
     if args.command == "context":

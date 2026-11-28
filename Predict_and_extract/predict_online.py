@@ -3,6 +3,7 @@
 # =============================================================================
 
 import warnings
+import contextlib
 import sys
 import os
 import pandas as pd
@@ -13,12 +14,7 @@ from scipy.signal import spectrogram
 from scipy.signal.windows import blackman
 from scipy.io import wavfile
 from tqdm import tqdm 
-import cProfile
-import pstats
 import cv2
-import concurrent.futures
-from tensorflow.keras.applications.vgg16 import preprocess_input
-import tensorflow as tf 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 matplotlib.use('Agg')
@@ -104,8 +100,7 @@ def process_audio_file(file_path, saving_folder="./images", batch_size=50, start
             fig.savefig(image_name, dpi=plt.rcParams['figure.dpi'])  # Save without borders
 
         fig.canvas.draw()
-        image = np.frombuffer(fig.canvas.tostring_rgb(), dtype=np.uint8)
-        image = image.reshape(fig.canvas.get_width_height()[::-1] + (3,))
+        image = np.asarray(fig.canvas.buffer_rgba())[..., :3].copy()
         images.append(image)
 
         low += int(sliding_w * fs)
@@ -117,6 +112,9 @@ def process_audio_file(file_path, saving_folder="./images", batch_size=50, start
     return images
 
 def process_and_predict(recording_folder_path, saving_folder, start_time=0, end_time = 1800, batch_size=50, save=False, save_p = True, model_path="models/model_vgg.h5", csv_path="predictions.csv"):
+    from tensorflow.keras.applications.vgg16 import preprocess_input
+    import tensorflow as tf
+
     files = os.listdir(recording_folder_path)
     model = tf.keras.models.load_model(model_path)
     batch_duration = batch_size * 0.4
@@ -149,29 +147,27 @@ def process_and_predict(recording_folder_path, saving_folder, start_time=0, end_
                     start = batch*batch_duration + start_time
                     images = process_audio_file(os.path.join(recording_folder_path, file_name), saving_folder_file, batch_size=batch_size, 
                                                 start_time=start, end_time=end_time, save=save)
-                    sys.stdout = open(os.devnull, 'w')
+                    with open(os.devnull, 'w') as devnull, contextlib.redirect_stdout(devnull):
+                        for idx, image in enumerate(images):
+                            image_start_time = start + idx * 0.4
+                            image_end_time = image_start_time + 0.4
+                            im_cop = image
+                            image = cv2.resize(image, (224, 224))
+                            image = np.expand_dims(image, axis=0)
+                            image = preprocess_input(image)
+                            prediction = model.predict(image, verbose=0)
+                            
+                            if prediction[0][1] > prediction[0][0]:
+                                record_names.append(file_name)
+                                positive_initial.append(image_start_time)
+                                positive_finish.append(image_end_time)
+                                class_1_scores.append(prediction[0][1])
+                            
+                                if save_p:
+                                    image_name = os.path.join(saving_positive, f"{image_start_time}-{image_end_time}.jpg")
+                                    cv2.imwrite(image_name, im_cop)  # Save the image using OpenCV
 
-                    for idx, image in enumerate(images):
-                        image_start_time = start + idx * 0.4
-                        image_end_time = image_start_time + 0.4
-                        im_cop = image
-                        image = cv2.resize(image, (224, 224))
-                        image = np.expand_dims(image, axis=0)
-                        image = preprocess_input(image)
-                        prediction = model.predict(image)
-                        
-                        if prediction[0][1] > prediction[0][0]:
-                            record_names.append(file_name)
-                            positive_initial.append(image_start_time)
-                            positive_finish.append(image_end_time)
-                            class_1_scores.append(prediction[0][1])
-                        
-                            if save_p:
-                                image_name = os.path.join(saving_positive, f"{image_start_time}-{image_end_time}.jpg")
-                                cv2.imwrite(image_name, im_cop)  # Save the image using OpenCV
-
-                    sys.stdout = sys.__stdout__
-
+            os.makedirs("predictions", exist_ok=True)
             save_csv(record_names, positive_initial, positive_finish, class_1_scores, f"predictions/{file_name}_predictions.csv")
 
 

@@ -7,27 +7,19 @@ import numpy as np
 from scipy.io import wavfile
 from tqdm import tqdm 
 import cv2
-from tensorflow.keras.applications.vgg16 import preprocess_input
-import tensorflow as tf
 import concurrent.futures
-from utils import *
+try:
+    from utils import process_audio_file, save_csv, transform_file_name
+except ImportError:
+    from .utils import process_audio_file, save_csv, transform_file_name
 import argparse
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
-# os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'  # Ignorer les messages d'information et de débogage de TensorFlow
-os.environ["CUDA_VISIBLE_DEVICES"] = ""
- 
-
 Newly_path = "/media/DOLPHIN_ALEXIS/Analyses_alexis/Newly_detected_whistles" # Where to save the difference with the basic model
-# model_path = "/users/zfne/emanuell/Documents/GitHub/Dolphins/DNN_whistle_detection/models/model_vgg.h5"#"/media/DOLPHIN_ALEXIS1/temp_alexis/Augmented_dataset.h5"
-model_path= "/users/zfne/emanuell/Documents/GitHub/Dolphins/DNN_whistle_detection/models/model_finetuned_vgg.h5" #which model to use to compare 
-
+model_path = "/users/zfne/emanuell/Documents/GitHub/Dolphins/DNN_whistle_detection/models/model_finetuned_vgg.h5" #which model to use to compare 
 model_name = os.path.basename(model_path).split(".")[0]
-print(f"Model name: {model_name}")
-
 Newly_path = os.path.join(Newly_path, model_name)
-os.makedirs(Newly_path, exist_ok=True)
 
 Non_finetuned_dir = "/media/DOLPHIN_ALEXIS/Analyses_alexis/2023_analysed/" # which year you want to compare with 
 
@@ -36,6 +28,7 @@ Non_finetuned_dir = "/media/DOLPHIN_ALEXIS/Analyses_alexis/2023_analysed/" # whi
 # =============================================================================
 
 def process_and_predict(file_path, batch_duration, start_time, end_time, batch_size, model, save_p, saving_folder_file, rescale = True):
+    from tensorflow.keras.applications.vgg16 import preprocess_input
     """
     Process and predict on an audio file.
 
@@ -154,6 +147,9 @@ def process_predict_extract_worker(file_name, recording_folder_path, saving_fold
 
 def process_predict_extract(recording_folder_path, saving_folder, start_time=0, end_time=1800, batch_size=50, 
                             save=False, save_p=True, model_path="models/model_vgg.h5", max_workers = 16, specific_files = None):
+    import tensorflow as tf
+
+    os.makedirs(Newly_path, exist_ok=True)
     """
     Process, predict, and extract from audio files in a folder.
 

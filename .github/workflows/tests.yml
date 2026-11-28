@@ -16,6 +16,9 @@ jobs:
           cache: pip
       - name: Install test dependencies
         # The tests use a fake model: TensorFlow and the GUI/video stack are not needed.
-        run: pip install "numpy<2" scipy pandas opencv-python-headless tqdm soundfile scikit-learn pytest
+        # CPU PyTorch, pyarrow (<20 for NumPy 1.x), Pillow, and librosa ensure all test suites run.
+        run: |
+          pip install "numpy<2" scipy pandas opencv-python-headless tqdm soundfile scikit-learn "pyarrow<20" Pillow librosa matplotlib pytest
+          pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
       - name: Run tests
         run: python -m pytest -q

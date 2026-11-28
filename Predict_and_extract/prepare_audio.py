@@ -8,10 +8,12 @@ from scipy.signal.windows import blackman
 from matplotlib import pyplot as plt
 from typing import List, Tuple
 from dataclasses import dataclass
-from skimage.metrics import structural_similarity as ssim
 from scipy.io import wavfile
 import time
-from predict_and_extract_online import prepare_image_batch, ProcessingConfig
+try:
+    from predict_and_extract_online import prepare_image_batch, ProcessingConfig
+except ImportError:
+    from .predict_and_extract_online import prepare_image_batch, ProcessingConfig
 
 config = ProcessingConfig(
         batch_duration=None,
@@ -81,8 +83,7 @@ def process_audio_file(file_path, saving_folder="./images", batch_size=50, start
             
 
         fig.canvas.draw()
-        image = np.frombuffer(fig.canvas.tostring_rgb(), dtype=np.uint8)
-        image = image.reshape(fig.canvas.get_width_height()[::-1] + (3,))
+        image = np.asarray(fig.canvas.buffer_rgba())[..., :3].copy()
 
         image = cv2.resize(image, (224, 224))
         image = np.expand_dims(image, axis=0)  # Keep this line for now (if you need the expanded dimension later)
@@ -219,8 +220,7 @@ def process_audio_file_optimized_adapted(file_path, saving_folder="./images", ba
 
 
         fig.canvas.draw()
-        image = np.frombuffer(fig.canvas.tostring_rgb(), dtype=np.uint8)
-        image = image.reshape(fig.canvas.get_width_height()[::-1] + (3,))
+        image = np.asarray(fig.canvas.buffer_rgba())[..., :3].copy()
         images.append(image)
 
 
@@ -429,8 +429,8 @@ def process_audio_file_super_fast2(file_path, saving_folder="./images", batch_si
         # Extract slice of audio
         x_w = x[low:low + samples_per_slice]
         # Compute spectrogram with the correct overlap and window
-        
-        
+        f, t, Sxx = spectrogram(x_w, fs, window=win, nperseg=wlen, noverlap=noverlap, nfft=nfft, mode='magnitude')
+
         # Convert to dB scale (adding a small constant to avoid log(0))
         Sxx_dB = 20 * np.log10(np.abs(Sxx) + 1e-14)
         
@@ -790,9 +790,7 @@ def process_audio_file_old(file_path, saving_folder="./images", batch_size=50, s
 
         fig.canvas.draw()
 
-        image = np.frombuffer(fig.canvas.tostring_rgb(), dtype=np.uint8)
-
-        image = image.reshape(fig.canvas.get_width_height()[::-1] + (3,))
+        image = np.asarray(fig.canvas.buffer_rgba())[..., :3].copy()
 
         images.append(image)
 

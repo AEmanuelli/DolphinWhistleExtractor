@@ -5,84 +5,95 @@ import threading
 import time
 from datetime import datetime
 from glob import glob
-from queue import Queue
+from queue import Empty, Queue
 from typing import Dict, Any, Tuple
-
-# GUI imports
-import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
 
 # Data analysis and visualization imports
 import numpy as np
 import pandas as pd
-from matplotlib.figure import Figure
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from PIL import Image
 from sklearn.metrics import (
-    accuracy_score, precision_score, recall_score, f1_score, 
-    roc_curve, auc, roc_auc_score, classification_report
+    accuracy_score, precision_score, recall_score, f1_score,
+    roc_curve, auc, roc_auc_score, classification_report,
 )
 
-# Deep learning imports
-from keras.models import load_model
-from tensorflow.keras.preprocessing.image import ImageDataGenerator
-from tensorflow.keras.applications.mobilenet_v2 import preprocess_input
-import tensorflow as tf
-import os
+# GUI imports
+try:
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+    from PIL import ImageTk
+except ImportError:
+    tk = None
+    ttk = None
+    filedialog = None
+    messagebox = None
+    Figure = None
+    FigureCanvasTkAgg = None
+    ImageTk = None
+
+
+def _import_keras():
+    import tensorflow as tf
+    from tensorflow.keras.applications.mobilenet_v2 import preprocess_input
+    from tensorflow.keras.models import load_model
+    try:
+        from tensorflow.keras.preprocessing.image import ImageDataGenerator
+    except ImportError:
+        from keras.src.legacy.preprocessing.image import ImageDataGenerator
+    return tf, load_model, ImageDataGenerator, preprocess_input
 
 # Import necessary functions from the main app
 
 
 def predict_in_batches(model, dataset, total_samples: int, batch_size: int, progress_callback=None):
     """Efficiently predicts in batches with TF optimizations."""
+    tf, _, _, _ = _import_keras()
     steps = int(np.ceil(total_samples / batch_size))
     predictions = []
     true_labels = []
-    
-    # Create optimized prediction function with graph execution
+
     @tf.function(reduce_retracing=True)
     def predict_optimized(x):
         return model(x, training=False)
-    
-    # Use prefetching to overlap preprocessing and model execution
+
     if isinstance(dataset, tf.data.Dataset):
         dataset = dataset.prefetch(tf.data.AUTOTUNE)
-    
+
     for i in range(steps):
         if progress_callback:
             progress_callback(i, steps)
         try:
             batch_x, batch_y = next(dataset)
-            # Use compiled function for prediction
             batch_pred = predict_optimized(batch_x).numpy()
             predictions.append(batch_pred)
             true_labels.append(batch_y)
-            
-            # Force release GPU memory if needed
-            if hasattr(tf, 'keras'):
-                tf.keras.backend.clear_session()
         except StopIteration:
             break
-    
-    # Efficiently combine results without unnecessary copies
+
     if predictions:
         predictions = np.vstack(predictions)
         true_labels = np.vstack(true_labels) if isinstance(true_labels[0], np.ndarray) else np.concatenate(true_labels)
     else:
         predictions = np.array([])
         true_labels = np.array([])
-    
-    # Ensure matching lengths
+
     min_len = min(len(predictions), len(true_labels)) if predictions.size and true_labels.size else 0
     return predictions[:min_len], true_labels[:min_len]
 
-def create_data_generator(directory: str, batch_size: int, preprocessing_function=preprocess_input, model_categorical=False, model_binary=False, rescale = False) -> ImageDataGenerator:
+
+def create_data_generator(directory: str, batch_size: int, preprocessing_function=None, model_categorical=False, model_binary=False, rescale=False):
     """Creates data generator with class_mode based on model type."""
+    _, _, ImageDataGenerator, default_preprocess = _import_keras()
+    if preprocessing_function is None:
+        preprocessing_function = default_preprocess
     class_mode = 'categorical' if model_categorical else 'binary' if model_binary else None
     if class_mode is None:
         raise ValueError("Model type (categorical or binary) must be specified.")
-    if rescale == False : 
-        datagen = ImageDataGenerator()
-    else : 
+    if not rescale:
+        datagen = ImageDataGenerator(preprocessing_function=preprocessing_function)
+    else:
         datagen = ImageDataGenerator(rescale=1./255)
     return datagen.flow_from_directory(directory, target_size=(224, 224), batch_size=batch_size, class_mode=class_mode, shuffle=False)
 
@@ -253,7 +264,12 @@ class ModelAnalysisGUI:
                 self.progress_bar['value'] = progress['percent']
                 self.status_label['text'] = progress['status']
                 self.time_label['text'] = progress.get('time_remaining', "")
-        except Queue.Empty:
+                if progress.get('done'):
+                    self.cancel_button['state'] = 'disabled'
+                    self.cancel_analysis = False
+                    if progress.get('update_results'):
+                        self.update_results()
+        except Empty:
             pass
         finally:
             self.root.after(100, self.check_progress_queue)
@@ -322,19 +338,19 @@ class ModelAnalysisGUI:
         if selected_file_index:
             image_path = os.path.join(self.test_dir, self.file_listbox.get(selected_file_index[0]))
             try:
-                img = tk.PhotoImage(file=image_path)
-                self.image_label.config(image=img)
+                pil_img = Image.open(image_path)
+                pil_img.thumbnail((300, 300))
+                img = ImageTk.PhotoImage(pil_img)
+                self.image_label.config(image=img, text="")
                 self.image_label.image = img
             except Exception as e:
-                self.image_label.config(text=f"Image error: {e}")
+                self.image_label.config(image="", text=f"Image error: {e}")
                 self.image_label.image = None
 
     def analysis_task(self):
         start_time = time.time()
         try:
-            # Performance optimization configurations
-            
-            # Limit TensorFlow memory growth to prevent using all GPU memory
+            tf, load_model, _, _ = _import_keras()
             gpus = tf.config.experimental.list_physical_devices('GPU')
             if gpus:
                 try:
@@ -343,20 +359,14 @@ class ModelAnalysisGUI:
                 except RuntimeError as e:
                     print(f"GPU config error: {e}")
 
-            # Set inter/intra parallelism threads for CPU efficiency
-            tf.config.threading.set_inter_op_parallelism_threads(os.cpu_count())
-            tf.config.threading.set_intra_op_parallelism_threads(os.cpu_count())
-            
             self.progress_queue.put({'percent': 0, 'status': "Loading model..."})
-            model = load_model(self.model_path, compile=False)  # Skip compilation for faster loading
+            model = load_model(self.model_path, compile=False)
             model.trainable = False
-            
-            # Create optimized inference function with graph execution
+
             @tf.function(reduce_retracing=True)
             def predict_optimized(images):
                 return model(images, training=False)
-            
-            # Test model type with small batch
+
             dummy_input = np.random.rand(1, 224, 224, 3).astype('float32')
             dummy_pred = model.predict(dummy_input, verbose=0)
             self.model_categorical = len(dummy_pred.shape) > 1 and dummy_pred.shape[1] > 1
@@ -366,26 +376,23 @@ class ModelAnalysisGUI:
 
             self.progress_queue.put({'percent': 20, 'status': "Counting samples..."})
             total_samples = len(glob(os.path.join(self.test_dir, '*/*.*g')))
+            if total_samples == 0:
+                raise Exception("No image files found in test directory")
             if self.cancel_analysis: raise Exception("Analysis cancelled")
 
-            # Determine optimal batch size based on available memory and cores
-            batch_size = min(int(self.batch_size_var.get()), total_samples)
-            # For most GPUs, powers of 2 tend to be more efficient
+            batch_size = max(1, min(int(self.batch_size_var.get()), total_samples))
             batch_size = max(32, 2**int(np.log2(batch_size)))
-            
+
             self.progress_queue.put({'percent': 30, 'status': "Preparing data..."})
-            
-            # Create optimized data pipeline with prefetching
             test_ds = create_data_generator(
-                self.test_dir, batch_size, 
-                model_categorical=self.model_categorical, 
+                self.test_dir, batch_size,
+                model_categorical=self.model_categorical,
                 model_binary=self.model_binary
             )
-            
-            # Replace standard predict function with faster implementation
-            def fast_predict(model, batch_x):
+
+            def fast_predict(batch_x):
                 return predict_optimized(batch_x).numpy()
-            
+
             def update_progress(current_step, total_steps):
                 if self.cancel_analysis: raise Exception("Analysis cancelled")
                 progress = (current_step + 1) / total_steps
@@ -393,51 +400,42 @@ class ModelAnalysisGUI:
                 time_remaining = max(0, (elapsed_time / progress) - elapsed_time if progress else 0)
                 time_str = f"~{int(time_remaining // 60)}m {int(time_remaining % 60)}s left" if time_remaining > 60 else f"~{int(time_remaining)}s left"
                 self.progress_queue.put({'percent': 40 + (50 * progress), 'status': f"Processing batch {current_step+1}/{total_steps}", 'time_remaining': time_str})
-            
+
             self.progress_queue.put({'percent': 40, 'status': "Predicting..."})
             start_time = time.time()
-            
-            # Modified prediction function to use optimized prediction
             steps = int(np.ceil(total_samples / batch_size))
             predictions = []
             true_labels = []
-            
+
             for i in range(steps):
                 if self.cancel_analysis: raise Exception("Analysis cancelled")
                 update_progress(i, steps)
                 try:
                     batch_x, batch_y = next(test_ds)
-                    # Use optimized prediction function 
-                    batch_predictions = fast_predict(model, batch_x)
-                    predictions.append(batch_predictions)
+                    predictions.append(fast_predict(batch_x))
                     true_labels.append(batch_y)
                 except StopIteration:
                     break
-            
+
             raw_predictions = np.concatenate(predictions, axis=0) if predictions else np.array([])
             true_labels = np.concatenate(true_labels, axis=0) if true_labels else np.array([])
-            
-            # Ensure consistent lengths
             min_len = min(len(raw_predictions), len(true_labels)) if raw_predictions.size and true_labels.size else 0
             raw_predictions = raw_predictions[:min_len]
             true_labels = true_labels[:min_len]
-            
+
             if not raw_predictions.size: raise Exception("No predictions made")
-            
+
             predictions_data = {'raw_predictions': raw_predictions, 'true_labels': true_labels, 'filenames': test_ds.filenames[:min_len]}
             self.current_predictions, self.current_true_labels, self.current_filenames = raw_predictions, true_labels, test_ds.filenames[:min_len]
-            
+
             inference_time = time.time() - start_time
             self.save_cache(self.get_cache_key(), predictions_data)
-            self.root.after(0, self.update_results)
-            self.progress_queue.put({'percent': 100, 'status': f"Analysis finished! Inference time: {inference_time:.2f}s", 'time_remaining': ""})
+            self.progress_queue.put({'percent': 100, 'status': f"Analysis finished! Inference time: {inference_time:.2f}s",
+                                     'time_remaining': "", 'done': True, 'update_results': True})
 
         except Exception as e:
-            self.progress_queue.put({'percent': 0, 'status': f"Error: {e}", 'time_remaining': ""})
+            self.progress_queue.put({'percent': 0, 'status': f"Error: {e}", 'time_remaining': "", 'done': True})
             print(f"Analysis error: {e}")
-        finally:
-            self.cancel_button['state'] = 'disabled'
-            self.cancel_analysis = False
 
     def save_misclassified_paths(self):
         filenames = self.file_listbox.get(0, tk.END)
@@ -600,6 +598,9 @@ class ModelComparisonGUI:
                 self.progress_bar['value'] = progress['percent']
                 self.status_label['text'] = progress['status']
                 self.time_label['text'] = progress.get('time_remaining', "")
+                if progress.get('done'):
+                    self.cancel_button['state'] = 'disabled'
+                    self.cancel_analysis = False
 
                 # Update model status in tree view if specified
                 if 'model_path' in progress and 'new_status' in progress:
@@ -608,7 +609,7 @@ class ModelComparisonGUI:
                             values = list(self.models_tree.item(item_id, 'values'))
                             values[2] = progress['new_status']
                             self.models_tree.item(item_id, values=values)
-        except Queue.Empty:
+        except Empty:
             pass
         finally:
             self.root.after(100, self.check_progress_queue)
@@ -688,12 +689,13 @@ class ModelComparisonGUI:
         self.analysis_thread.start()
 
     def _run_predictions_for_all_models(self):
+        _, load_model, _, _ = _import_keras()
         batch_size = int(self.batch_size_var.get())
         test_dir = self.test_dir
 
         for i, model_data in enumerate(self.models_data):
             if self.cancel_analysis:
-                self.progress_queue.put({'percent': 0, 'status': "Analysis cancelled", 'time_remaining': "", 'model_path': model_data['path'], 'new_status': 'Cancelled'})
+                self.progress_queue.put({'percent': 0, 'status': "Analysis cancelled", 'time_remaining': "", 'model_path': model_data['path'], 'new_status': 'Cancelled', 'done': True})
                 return
 
             model_path = model_data['path']
@@ -709,6 +711,8 @@ class ModelComparisonGUI:
 
                 self.progress_queue.put({'percent': 10, 'status': f"Counting samples for {model_name}", 'model_path': model_path, 'new_status': 'Counting Samples'})
                 total_samples = len(glob(os.path.join(test_dir, '*/*.*g')))
+                if total_samples == 0:
+                    raise Exception("No image files found in test directory")
 
                 self.progress_queue.put({'percent': 20, 'status': f"Preparing data for {model_name}", 'model_path': model_path, 'new_status': 'Preparing Data'})
                 test_ds = create_data_generator(test_dir, batch_size, model_categorical=model_categorical, model_binary=model_binary)
@@ -716,7 +720,7 @@ class ModelComparisonGUI:
                 def update_progress(current_step, total_steps):
                     if self.cancel_analysis: raise Exception("Analysis cancelled")
                     progress = (current_step + 1) / total_steps
-                    percent = 20 + (70 * progress) # Prediction progress from 20% to 90%
+                    percent = 20 + (70 * progress)
                     self.progress_queue.put({'percent': percent, 'status': f"Predicting for {model_name} ({current_step+1}/{total_steps})", 'model_path': model_path, 'new_status': 'Predicting'})
 
                 self.progress_queue.put({'percent': 30, 'status': f"Predicting for {model_name}...", 'model_path': model_path, 'new_status': 'Predicting'})
@@ -726,7 +730,6 @@ class ModelComparisonGUI:
                 elapsed_time = time.time() - start_time
                 time_str = f"Prediction Time: {elapsed_time:.2f}s"
 
-                predictions_data = {'raw_predictions': raw_predictions, 'true_labels': true_labels, 'filenames': test_ds.filenames[:len(raw_predictions)]}
                 model_data['predictions'] = raw_predictions
                 model_data['true_labels'] = true_labels
                 model_data['filenames'] = test_ds.filenames[:len(raw_predictions)]
@@ -737,11 +740,9 @@ class ModelComparisonGUI:
                 error_msg = f"Error analyzing {model_name}: {e}"
                 self.progress_queue.put({'percent': 0, 'status': error_msg, 'time_remaining': "", 'model_path': model_path, 'new_status': 'Error'})
                 print(error_msg)
-                continue # Continue to next model even if one fails
+                continue
 
-        self.progress_queue.put({'percent': 100, 'status': "All models analyzed.", 'time_remaining': ""})
-        self.cancel_button['state'] = 'disabled'
-        self.cancel_analysis = False
+        self.progress_queue.put({'percent': 100, 'status': "All models analyzed.", 'time_remaining': "", 'done': True})
 
 
     def compare_models(self):
@@ -869,6 +870,8 @@ def modify_main_class():
     ModelAnalysisGUI.__init__ = new_init
 
 if __name__ == "__main__":
+    if tk is None:
+        raise RuntimeError("tkinter is required to run the GUI")
     modify_main_class()
     root = tk.Tk()
     app = ModelAnalysisGUI(root)

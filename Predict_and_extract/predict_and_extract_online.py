@@ -113,10 +113,13 @@ class TorchWhistleDetector:
     def __init__(self, model_path: str):
         try:
             import torch
-            import torch_models
         except ImportError as exc:
             raise ImportError("PyTorch checkpoints need torch and torchvision: "
                               "pip install torch torchvision") from exc
+        try:
+            import torch_models
+        except ImportError:
+            from . import torch_models
 
         if not os.path.exists(model_path):
             raise FileNotFoundError(f"Model file not found: {model_path}")
@@ -173,8 +176,9 @@ def prepare_image_batch(images: List[np.ndarray], start_time: float,
         return np.array([]), []
 
     hop = config.spectrogram.window_hop
+    duration = config.spectrogram.window_duration
     starts = np.round(start_time + np.arange(len(images)) * hop, 2)
-    ends = np.round(starts + hop, 2)
+    ends = np.round(starts + duration, 2)
     time_info = [(image, float(start), float(end)) for image, start, end in zip(images, starts, ends)]
 
     batch = np.array([cv2.resize(img, config.image_size) for img in images])
@@ -256,7 +260,10 @@ def process_and_predict(file_path: str, config: ProcessingConfig,
             images = [spectrogram_image(x[low:low + samples_per_window], fs, settings, DATASET_IMAGE_SIZE)
                       for low in batch_starts]
         else:  # a model trained on another front-end gets the same images as in training
-            import frontends
+            try:
+                import frontends
+            except ImportError:
+                from . import frontends
             if samples_per_window != frontends.WINDOW_SAMPLES or fs != frontends.SAMPLE_RATE:
                 raise ValueError(f"The {frontend!r} front-end needs 0.4 s windows at 96 kHz (--spectrogram paper)")
             images = list(frontends.window_images(frontend, np.stack([x[low:low + samples_per_window]
@@ -285,28 +292,54 @@ def process_and_predict(file_path: str, config: ProcessingConfig,
     return record_names, positive_initial, positive_finish, class_1_scores
 
 
-def prediction_csv_path(saving_folder: Path, file_name: str) -> Path:
+_SKIPPED = object()
+
+
+def _folder_key(file_name: str, disambiguate: bool = False) -> str:
+    if not disambiguate:
+        return Path(file_name).stem
+    normalized = file_name.replace("\\", "/").strip("/")
+    return normalized.replace("/", "__")
+
+
+def prediction_csv_path(saving_folder: Path, file_name: str, disambiguate: bool = False) -> Path:
     """Path of the predictions CSV written for a given recording."""
+    key = _folder_key(file_name, disambiguate=disambiguate)
     stem = Path(file_name).stem
-    return Path(saving_folder) / stem / f"{stem}.wav_predictions.csv"
+    return Path(saving_folder) / key / f"{stem}.wav_predictions.csv"
+
+
+def _colliding_files(candidates: List[str]) -> set:
+    """Return file names whose default stem collides with another candidate or uses subdirectories."""
+    by_stem: Dict[str, List[str]] = {}
+    for name in candidates:
+        by_stem.setdefault(Path(name).stem, []).append(name)
+    colliding = set()
+    for names in by_stem.values():
+        if len(names) > 1:
+            colliding.update(names)
+    for name in candidates:
+        if Path(name).parent != Path("."):
+            colliding.add(name)
+    return colliding
 
 
 def process_single_file(file_name: str, recording_folder: Path, saving_folder: Path,
                         config: ProcessingConfig, start_time: float, end_time: Optional[float],
-                        detector) -> Optional[int]:
+                        detector, disambiguate: bool = False):
     """
     Detect whistles in one recording and write its predictions CSV.
 
     Returns:
-        Number of detections, or None if the file was skipped (already processed).
+        Number of detections, or ``_SKIPPED`` if the file was already processed.
 
     The CSV is only written when processing succeeded, so a file that failed is
     retried on the next run instead of being recorded as "no whistle".
     """
-    prediction_path = prediction_csv_path(saving_folder, file_name)
+    prediction_path = prediction_csv_path(saving_folder, file_name, disambiguate=disambiguate)
     if prediction_path.exists():
         logger.info("Skipping %s: already processed", file_name)
-        return None
+        return _SKIPPED
 
     file_saving_folder = prediction_path.parent
     file_saving_folder.mkdir(exist_ok=True, parents=True)
@@ -337,10 +370,12 @@ def list_files_to_process(recording_folder: Path, saving_folder: Path,
     else:
         candidates = [f for f in os.listdir(recording_folder) if (recording_folder / f).is_file()]
 
-    return sorted(
-        f for f in candidates
-        if f.lower().endswith(AUDIO_EXTENSIONS) and not prediction_csv_path(saving_folder, f).exists()
-    )
+    audio_candidates = sorted(f for f in candidates if f.lower().endswith(AUDIO_EXTENSIONS))
+    colliding = _colliding_files(audio_candidates)
+    return [
+        f for f in audio_candidates
+        if not prediction_csv_path(saving_folder, f, disambiguate=(f in colliding)).exists()
+    ]
 
 
 def process_predict_extract(recording_folder_path: str, saving_folder: str,
@@ -388,6 +423,8 @@ def process_predict_extract(recording_folder_path: str, saving_folder: str,
     saving_folder = Path(saving_folder)
     if not recording_folder.is_dir():
         raise FileNotFoundError(f"Recordings folder not found: {recording_folder}")
+    if start_time < 0:
+        raise ValueError("start_time must be non-negative.")
     saving_folder.mkdir(exist_ok=True, parents=True)
 
     started = time.time()
@@ -413,6 +450,9 @@ def process_predict_extract(recording_folder_path: str, saving_folder: str,
     )
 
     detector = load_detector(model_path)
+    if getattr(detector, "frontend", "paper") != "paper" and (cut_low_freq is not None or cut_high_freq is not None):
+        logger.warning("cut_low_freq / cut_high_freq are ignored for the %r front-end (uses 2-48 kHz).",
+                       detector.frontend)
     if image_normalize and getattr(detector, "handles_normalization", False):
         logger.warning("image_normalize ignored: this model normalises its inputs itself")
         image_normalize = False
@@ -432,19 +472,24 @@ def process_predict_extract(recording_folder_path: str, saving_folder: str,
 
     results: Dict[str, Optional[int]] = {}
     lock = threading.Lock()
+    colliding = _colliding_files(files_to_process)
 
     with tqdm(total=len(files_to_process), desc="Processing files") as pbar, \
             concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {
             executor.submit(process_single_file, file_name, recording_folder, saving_folder,
-                            config, start_time, end_time, detector): file_name
+                            config, start_time, end_time, detector, file_name in colliding): file_name
             for file_name in files_to_process
         }
         for future in concurrent.futures.as_completed(futures):
             file_name = futures[future]
             try:
-                results[file_name] = future.result()
-                status = f"{file_name}: {results[file_name] or 0} detections"
+                outcome = future.result()
+                if outcome is _SKIPPED:
+                    status = f"{file_name}: skipped (already processed)"
+                else:
+                    results[file_name] = outcome
+                    status = f"{file_name}: {outcome} detections"
             except Exception as e:  # keep going with the other recordings
                 results[file_name] = None
                 status = f"{file_name}: failed ({e})"

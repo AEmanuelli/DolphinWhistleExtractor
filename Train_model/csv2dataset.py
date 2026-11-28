@@ -4,9 +4,10 @@ import os
 from tqdm.auto import tqdm 
 import math
 
-sys.path.append(os.path.abspath(''))  # Add the root directory to sys.path
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO_ROOT, "Predict_and_extract"))
 
-from DNN_whistle_detection.Predict_and_extract.utils import process_audio_file, process_audio_file_alternative, name_saving_folder, count_lines_in_csv
+from utils import process_audio_file, name_saving_folder, count_lines_in_csv
 
 # Function to process intervals for a single recording
 def process_recording(csv_rows, audio_file_path, saving_folder, HD = False, window_size = .4, margin = 0.3, neg_per_int =50):
@@ -63,23 +64,13 @@ def process_recording(csv_rows, audio_file_path, saving_folder, HD = False, wind
         end_time_processed_neg = end_time_neg + (window_size - (end_time_neg % window_size)) - 3*window_size
 
         try:
-            if HD : 
-                # Traitement de l'intervalle audio POSITIF
-                process_audio_file_alternative(audio_file_path, saving_folder=saving_folder_pos, start_time=start_time_processed_pos, 
-                                               end_time=end_time_processed_pos, save=True)
-                if ok_neg:
-                    # Traitement de l'intervalle audio NÉGATIF
-                    process_audio_file_alternative(audio_file_path, saving_folder=saving_folder_neg, start_time=start_time_processed_neg, 
-                                                end_time=end_time_processed_neg, batch_size = neg_per_int, save=True)
-            else:   
-                # # Traitement de l'intervalle audio POSITIF 
-                process_audio_file(audio_file_path, saving_folder=saving_folder_pos, start_time=start_time_processed_pos, 
-                                   end_time=end_time_processed_pos, save=True)
-                print(start_time_processed_pos)
-                if ok_neg:
-                    # Traitement de l'intervalle audio NÉGATIF
-                    process_audio_file(audio_file_path, saving_folder=saving_folder_neg, start_time=start_time_processed_neg, 
-                                                end_time=end_time_processed_neg, batch_size = neg_per_int, save=True)
+            # Note: `process_audio_file` handles spectrogram extraction for both modes.
+            process_audio_file(audio_file_path, saving_folder=saving_folder_pos, start_time=start_time_processed_pos,
+                               end_time=end_time_processed_pos, save=True)
+            print(start_time_processed_pos)
+            if ok_neg:
+                process_audio_file(audio_file_path, saving_folder=saving_folder_neg, start_time=start_time_processed_neg,
+                                   end_time=end_time_processed_neg, batch_size=neg_per_int, save=True)
             print(f"OK pour {audio_file_path}")
             break
         except Exception as e:

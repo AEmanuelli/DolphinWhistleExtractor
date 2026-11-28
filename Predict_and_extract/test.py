@@ -1,17 +1,18 @@
-# from utils import process_audio_file, process_audiào_file_super_fast
 import os
+import time
 import numpy as np
 import cv2
 from scipy.signal import spectrogram
 from scipy.signal.windows import blackman
 from matplotlib import pyplot as plt
-from typing import List, Tuple
-from dataclasses import dataclass
-from skimage.metrics import structural_similarity as ssim
 from scipy.io import wavfile
-import time
-from predict_and_extract_online import prepare_image_batch, ProcessingConfig
-from prepare_audio import process_audio_file_super_fast2, process_audio_file_old
+
+try:
+    from predict_and_extract_online import prepare_image_batch, ProcessingConfig
+    from prepare_audio import process_audio_file_super_fast2, process_audio_file_old
+except ImportError:
+    from .predict_and_extract_online import prepare_image_batch, ProcessingConfig
+    from .prepare_audio import process_audio_file_super_fast2, process_audio_file_old
 
 def process_audio_file_corrected(file_path, saving_folder="./images", batch_size=50, start_time=0, end_time=3, 
                        save=False, wlen=2048, nfft=2048, sliding_w=0.4, cut_low_frequency=3, 
@@ -97,7 +98,11 @@ def process_audio_file_corrected(file_path, saving_folder="./images", batch_size
         # Convert to dB scale as in original
         Sxx = 10 * np.log10(np.abs(Sxx) + 1e-19)
         # Normalize Sxx to 0-255
-        Sxx = (Sxx - np.min(Sxx)) / (np.max(Sxx) - np.min(Sxx)) * 255
+        sxx_min, sxx_max = np.min(Sxx), np.max(Sxx)
+        if sxx_max > sxx_min:
+            Sxx = (Sxx - sxx_min) / (sxx_max - sxx_min) * 255
+        else:
+            Sxx = np.zeros_like(Sxx)
 
         if first_slice:
             # f is in Hz; use kHz limits
@@ -221,8 +226,7 @@ def process_audio_file_local(file_path, saving_folder="./images", batch_size=50,
             fig.savefig(image_name, dpi=plt.rcParams['figure.dpi'])  # Save without borders
 
         fig.canvas.draw()
-        image = np.frombuffer(fig.canvas.tostring_rgb(), dtype=np.uint8)
-        image = image.reshape(fig.canvas.get_width_height()[::-1] + (3,))
+        image = np.asarray(fig.canvas.buffer_rgba())[..., :3].copy()
         images.append(image)
 
         low += samples_per_slice//2
@@ -232,127 +236,38 @@ def process_audio_file_local(file_path, saving_folder="./images", batch_size=50,
     return images
 
 
-config = ProcessingConfig(
+def test_process(function, flactest, config):
+    start = time.time()
+    images = function(flactest, saving_folder="./tests_with_processaudio",
+        batch_size=config.batch_size, start_time=39.2, end_time=None, save=True, wlen=2048,
+        nfft=2048, target_height_px=677, target_width_px=902, sliding_w=0.4, cut_low_frequency=3, cut_high_frequency=20)
+
+    _, batch_info = prepare_image_batch(images, start_time=0, config=config)
+    prepared_images = batch_info[0]
+    cv2.imwrite(f"testeee_{function.__name__}.jpg", prepared_images[0])
+    print(f"Execution time: {time.time() - start:.2f} seconds")
+    return prepared_images[0]
+
+
+if __name__ == "__main__":
+    config = ProcessingConfig(
         batch_duration=None,
         batch_size=2,
         cut_low_frequency=None,
         cut_high_frequency=None,
         image_normalize=False,
-        image_size=(224, 224),  # Standard size for most models
-        save_positive_examples = True,
+        image_size=(224, 224),
+        save_positive_examples=True,
     )
+    flactest = "/home/emanuelli/Bureau/Test_material/2021_06_24_08_44_07_10.flac"
+    test_process(process_audio_file_corrected, flactest, config)
 
-# wavtest = "/home/emanuelli/Téléchargements/68028001.wav"
-flactest = "/home/emanuelli/Bureau/Test_material/2021_06_24_08_44_07_10.flac"
-
-def test_process(function, *args):
-    start = time.time()
-    images = function(flactest, saving_folder= "./tests_with_processaudio", 
-        batch_size=config.batch_size, start_time=39.2, end_time=None, save=True, wlen=2048, 
-        nfft=2048, target_height_px=677, target_width_px=902, sliding_w=0.4, cut_low_frequency=3, cut_high_frequency=20)
-
-    _ , batch_info = prepare_image_batch(images, start_time = 0, config = config)
-    non_prep_image = images[0]
-    prepared_images = batch_info[0]
-
-    # print(prepared_images)
-    # print(non_prep_image==prepared_images[0])
-
-    cv2.imwrite(f"testeee_{function}.jpg", prepared_images[0])
-    print(f"Execution time: {time.time() - start:.2f} seconds")
-    return prepared_images[0]
-
-test_process(process_audio_file_corrected)
-
-# print(test_process(process_audio_file_local) == test_process(process_audio_file))
-
-# print( test_process(process_audio_file_local)== test_process(process_audio_file_super_fast))
-
-# print( test_process(process_audio_file_super_fast)== test_process(process_audio_file_super_fast2))
-
-
-# test_process(process_audio_file_local)
-
-
-
-
-
-# def prepare_image_batch(images: List[np.ndarray], start_time: float, 
-#                                   config: ProcessingConfig) -> Tuple[np.ndarray, List[Tuple[np.ndarray, float, float]]]:
-#     """
-#     Vectorized implementation of image batch preparation for massive performance improvement.
-    
-#     Args:
-#         images: List of spectrograms
-#         start_time: Start time of the first image
-#         config: Processing configuration
-        
-#     Returns:
-#         Tuple of processed images ready for prediction and time information
-#     """
-#     if not images:
-#         return np.array([]), []
-    
-#     # Pre-allocate arrays with exact shape needed
-#     batch_size = len(images)
-    
-#     # Stack images first for vectorized operations
-#     # Use numpy's stack to avoid Python loop
-#     original_images = [img.copy() for img in images]
-    
-#     # Calculate all start/end times at once using vectorized operations
-#     image_start_times = start_time + np.arange(batch_size) * 0.4
-#     image_end_times = image_start_times + 0.4
-    
-#     # Round for consistent output
-#     image_start_times = np.round(image_start_times, 2)
-#     image_end_times = np.round(image_end_times, 2)
-    
-#     # Create time info list
-#     time_info = [(original_images[i], image_start_times[i], image_end_times[i]) 
-#                  for i in range(batch_size)]
-    
-#     # Process all images at once when possible
-#     # Convert to numpy array for vectorized operations
-#     processed_images = []
-    
-#     # Use OpenCV's batch processing if available
-#     if hasattr(cv2, 'resize_batch'):
-#         # OpenCV 4.7+ has batch processing
-#         processed_images = cv2.resize_batch(images, config.image_size)
-#     else:
-#         # Fall back to list comprehension which is still faster than for loop
-#         processed_images = np.array([cv2.resize(img, config.image_size) for img in images])
-    
-#     # Add channel dimension if needed - vectorized operation
-#     if processed_images.shape[-1] != 3:
-#         if len(processed_images.shape) == 3:  # [batch, height, width]
-#             processed_images = np.repeat(processed_images[:, :, :, np.newaxis], 3, axis=3)
-#         else:  # Handle single image case
-#             processed_images = np.repeat(processed_images[:, :, np.newaxis], 3, axis=2)
-    
-#     # Normalize in a single vectorized operation if required
-#     if config.image_normalize:
-#         processed_images = processed_images / 255.0
-    
-#     # Ensure correct dtype for TensorFlow
-#     return processed_images.astype(np.float32), time_info
-
-
-
-
-# image path 
-matlab_image = "/home/emanuelli/Bureau/Test_material/original images/2021_06_24_08_44_07_10.flac-39.6.jpg"
-fast_image = "/home/emanuelli/Documents/GitHub/Dolphins/tests_with_processaudio/2021_06_24_08_44_07_10-39.60_fast.jpg"
-
-for image in [fast_image, matlab_image]:
-    # Load the image
-    img = cv2.imread(image)
-    # calculate the statistics on the pixel values
-    # first, the mean
-    mean = cv2.mean(img)[:3]
-    # then the standard deviation
-    stddev = cv2.meanStdDev(img)[1].flatten()[:3]
-    # Print the results
-    print("Mean:", mean)
-    print("Standard Deviation:", stddev)
+    matlab_image = "/home/emanuelli/Bureau/Test_material/original images/2021_06_24_08_44_07_10.flac-39.6.jpg"
+    fast_image = "/home/emanuelli/Documents/GitHub/Dolphins/tests_with_processaudio/2021_06_24_08_44_07_10-39.60_fast.jpg"
+    for image in [fast_image, matlab_image]:
+        img = cv2.imread(image)
+        if img is not None:
+            mean = cv2.mean(img)[:3]
+            stddev = cv2.meanStdDev(img)[1].flatten()[:3]
+            print("Mean:", mean)
+            print("Standard Deviation:", stddev)

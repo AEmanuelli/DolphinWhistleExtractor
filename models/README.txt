@@ -38,3 +38,7 @@ README.
 option --image_norm); on raw 0-255 images it predicts "whistle" for almost every
 window. The initial VGG model does not take normalised images. Use the setting
 the model was trained with.
+
+Note: `Predict_and_extract/model.tflite` is an unreferenced legacy TFLite export
+from `Predict_and_extract/pipeline.ipynb` kept for reference; `main.py` and the
+GUIs expect `.keras`, `.h5`, `.pt`, or `.pth` checkpoints.

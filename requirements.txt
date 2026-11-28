@@ -3,7 +3,7 @@ librosa==0.10.1
 matplotlib==3.7.5
 moviepy==1.0.3
 numpy<2.0.0,>=1.20.0
-opencv_python==4.8.1.78
+opencv-python-headless==4.8.1.78
 pandas==2.2.2
 Pillow>=9.0
 requests>=2.28
@@ -13,6 +13,7 @@ soundfile>=0.12
 tensorflow==2.17.0
 tqdm==4.66.2
 # Optional, for PyTorch checkpoints (the OpenWhistle paper's VGG16, models trained with
-# Train_model/train_openwhistle.py) and for training (also needs pyarrow):
+# Train_model/train_openwhistle.py) and for evaluation/training (pyarrow<20 keeps NumPy 1.x compatibility):
 # torch
 # torchvision
+# pyarrow<20

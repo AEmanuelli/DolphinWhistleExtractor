@@ -237,3 +237,30 @@ def test_recording_types_and_excluded_recordings(tmp_path):
                            log=lambda message: None)
     assert summary["excluded_recording_windows"] == 32 and summary["train_windows"] == 16
     assert set(summary["val_accuracy_by_recording_type"]) == {"single_channel"}
+
+
+def test_chunk_dataset_is_picklable_and_sweep_preserves_existing_results(tmp_path):
+    import pickle
+
+    ds = tr._ChunkDataset(np.zeros((4, 8, 8), dtype=np.uint8), np.array([0, 1, 0, 1]),
+                          [np.array([0, 1]), np.array([2, 3])])
+    roundtrip = pickle.loads(pickle.dumps(ds))
+    assert len(roundtrip) == 2 and roundtrip[1][1].tolist() == [0, 1]
+
+    # Sweep with `only` must keep previously finished runs and not mutate input dicts
+    import csv
+    import json
+
+    data = tr.Data(train=fake_split(32, 0), validation=fake_split(16, 1))
+    sweep_cfg = {
+        "base": {"arch": "tinycnn_8", "pretrained": False, "epochs": 1, "batch_size": 16, "img_size": 64},
+        "runs": [{"name": "r1"}, {"name": "r2"}],
+    }
+    sweep_path = tmp_path / "sweep.json"
+    sweep_path.write_text(json.dumps(sweep_cfg))
+    out = tmp_path / "sweep_out"
+    tr.run_sweep(str(sweep_path), str(out), data=data, only=["r1"], device="cpu")
+    tr.run_sweep(str(sweep_path), str(out), data=data, only=["r2"], device="cpu")
+
+    rows = list(csv.DictReader(open(out / "sweep_results.csv")))
+    assert {r["run"] for r in rows} == {"r1", "r2"}

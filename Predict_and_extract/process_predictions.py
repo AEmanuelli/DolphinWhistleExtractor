@@ -77,9 +77,13 @@ def extraire_extraits_video(intervalles, fichier_video, dossier_sortie_video):
     video = VideoFileClip(fichier_video)
     try:
         for debut, fin in tqdm(intervalles, desc=f'Extraction pour {fichier_video}', leave=False):
+            start = max(0.0, float(debut))
+            stop = min(float(video.duration), float(fin)) if video.duration is not None else float(fin)
+            if stop <= start:
+                continue
             chemin_sortie = os.path.join(dossier_sortie_video, f'extrait_{debut}_{fin}.mp4')
             if not os.path.exists(chemin_sortie):
-                video.subclip(debut, fin).write_videofile(chemin_sortie, verbose=False)
+                video.subclip(start, stop).write_videofile(chemin_sortie, verbose=False)
     finally:
         video.close()
 
@@ -95,10 +99,17 @@ def _write_note(folder_path, note_name, message):
 
 def find_recording(recording_folder_path, folder_name):
     """Path of the recording (.wav or .flac) named ``folder_name``, or None."""
-    for extension in (".wav", ".flac", ".WAV", ".FLAC"):
-        candidate = os.path.join(recording_folder_path, folder_name + extension)
-        if os.path.exists(candidate):
-            return candidate
+    rel_candidates = [folder_name]
+    if "__" in folder_name:
+        rel_candidates.append(folder_name.replace("__", os.sep))
+    for rel in rel_candidates:
+        direct = os.path.join(recording_folder_path, rel)
+        if os.path.isfile(direct):
+            return direct
+        for extension in (".wav", ".flac", ".WAV", ".FLAC"):
+            candidate = os.path.join(recording_folder_path, rel + extension)
+            if os.path.isfile(candidate):
+                return candidate
     return None
 
 
@@ -130,8 +141,14 @@ def process_non_empty_file(prediction_file_path, folder_name, recording_folder_p
 
     dossier_sortie_video = os.path.join(folder_path, "extraits")
     if audio:
-        from vidéoaudio import vidéoetaudio
-        fichier_audio = os.path.join(recording_folder_path, folder_name + ".wav")
+        try:
+            from vidéoaudio import vidéoetaudio
+        except ImportError:
+            from .vidéoaudio import vidéoetaudio
+        fichier_audio = find_recording(recording_folder_path, folder_name)
+        if fichier_audio is None:
+            _write_note(folder_path, "No_Audio_found.txt", f"No audio file found for {folder_name}")
+            return
         dossier_sortie_video_et_audio = dossier_sortie_video + "_avec_audio"
         os.makedirs(dossier_sortie_video_et_audio, exist_ok=True)
         vidéoetaudio(intervalles_fusionnes, fichier_video, fichier_audio, dossier_sortie_video_et_audio)
@@ -170,7 +187,14 @@ def process_prediction_file(prediction_file_path, folder_name, recording_folder_
 def process_folder(root, folder_name, recording_folder_path, folder_path, exit, audio=True, audio_only=True,
                    **sequence_rules):
     """Process the predictions CSV of one recording folder, if there is one."""
-    prediction_file_path = os.path.join(root, folder_name, folder_name + ".wav_predictions.csv")
+    sub_dir = os.path.join(root, folder_name)
+    prediction_file_path = os.path.join(sub_dir, folder_name + ".wav_predictions.csv")
+    if not os.path.exists(prediction_file_path):
+        candidates = sorted(
+            f for f in os.listdir(sub_dir) if f.endswith("_predictions.csv")
+        )
+        if candidates:
+            prediction_file_path = os.path.join(sub_dir, candidates[0])
     if os.path.exists(prediction_file_path):
         process_prediction_file(prediction_file_path, folder_name, recording_folder_path, folder_path,
                                 audio=audio, audio_only=audio_only, exit=exit, **sequence_rules)
@@ -195,9 +219,10 @@ def process_prediction_files_in_folder(root, recording_folder_path, max_workers=
     """
     if exit is None:
         exit = os.path.join(root, "extracted_audio")
+    exit_abs = os.path.abspath(exit)
 
     folders = [name for name in sorted(os.listdir(root))
-               if os.path.isdir(os.path.join(root, name)) and os.path.join(root, name) != exit]
+               if os.path.isdir(os.path.join(root, name)) and os.path.abspath(os.path.join(root, name)) != exit_abs]
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {

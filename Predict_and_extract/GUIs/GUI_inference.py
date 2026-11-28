@@ -1,6 +1,13 @@
 import os
-import tkinter as tk
-from tkinter import ttk, filedialog, messagebox, scrolledtext
+try:
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox, scrolledtext
+except ImportError:  # allows pure validation helpers to be imported/tested without tkinter
+    tk = None
+    ttk = None
+    filedialog = None
+    messagebox = None
+    scrolledtext = None
 import subprocess
 import sys
 import threading
@@ -15,7 +22,8 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 predict_dir = os.path.dirname(current_dir)
 
 # Add the 'Predict' directory to sys.path at the beginning
-sys.path.insert(0, predict_dir)
+if predict_dir not in sys.path:
+    sys.path.insert(0, predict_dir)
 
 # -----------------------
 # Default paths (relative to the repository, never machine-specific)
@@ -25,6 +33,139 @@ cwd = os.getcwd()
 default_model_path = os.path.join(repo_root, "models", "base_MobileNetV2.keras")
 default_recordings = os.path.join(cwd, "recordings")
 default_saving_folder = os.path.join(cwd, "processed", f"processed_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
+
+MODEL_FILETYPES = [
+    ("Model files", "*.keras *.h5 *.pt *.pth"),
+    ("Keras Model", "*.keras *.h5"),
+    ("PyTorch Checkpoint", "*.pt *.pth"),
+    ("All files", "*.*"),
+]
+SPECTROGRAM_DEFAULTS = {
+    "paper": (2.0, 22.0),
+    "legacy": (3.0, 20.0),
+}
+_FrameBase = ttk.Frame if ttk is not None else object
+
+
+def parse_and_validate_inputs(
+    *,
+    model_path: str,
+    recordings: str,
+    saving_folder: str,
+    start_time_str: str = "0",
+    end_time_str: str = "",
+    batch_size_str: str = "64",
+    max_workers_str: str = "8",
+    clf_str: str = "2",
+    chf_str: str = "22",
+    threshold_str: str = "0.5",
+    spectrogram: str = "paper",
+    save: bool = False,
+    save_p: bool = True,
+    extract: bool = False,
+    max_gap_str: str = "6",
+    min_duration_str: str = "2",
+    max_duration_str: str = "20",
+    image_norm: bool = False,
+    use_specific_files: bool = False,
+    specific_files_path: str = "",
+) -> dict:
+    """Validate GUI field strings and return normalized configuration parameters."""
+    model_path = model_path.strip()
+    recordings = recordings.strip()
+    saving_folder = saving_folder.strip()
+    specific_files_path = specific_files_path.strip() if use_specific_files else ""
+
+    if not model_path or not os.path.isfile(model_path):
+        raise ValueError("Model path does not exist or is not a file.")
+    if not recordings or not os.path.isdir(recordings):
+        raise ValueError("Recordings folder does not exist or is not a directory.")
+    if not saving_folder:
+        raise ValueError("Output folder must not be empty.")
+    if use_specific_files and (not specific_files_path or not os.path.isfile(specific_files_path)):
+        raise ValueError("Specific files list file does not exist.")
+    if spectrogram not in SPECTROGRAM_DEFAULTS:
+        raise ValueError(f"Unknown spectrogram preset {spectrogram!r}.")
+
+    start_time = float(start_time_str.strip() or "0")
+    end_clean = end_time_str.strip()
+    end_time = float(end_clean) if end_clean else None
+    if start_time < 0:
+        raise ValueError("Start time must be non-negative.")
+    if end_time is not None and end_time <= start_time:
+        raise ValueError("End time must be greater than start time.")
+
+    batch_size = int(batch_size_str.strip())
+    max_workers = int(max_workers_str.strip())
+    clf = float(clf_str.strip())
+    chf = float(chf_str.strip())
+    threshold = float(threshold_str.strip())
+    max_gap = float(max_gap_str.strip() or "6")
+    min_duration = float(min_duration_str.strip() or "2")
+    max_duration = float(max_duration_str.strip() or "20")
+
+    if batch_size <= 0:
+        raise ValueError("Batch size must be a positive integer.")
+    if max_workers <= 0:
+        raise ValueError("Max workers must be a positive integer.")
+    if not 0.0 <= threshold <= 1.0:
+        raise ValueError("Detection threshold must be between 0.0 and 1.0.")
+    if clf < 0:
+        raise ValueError("Cut Low Frequency must be non-negative.")
+    if chf <= 0:
+        raise ValueError("Cut High Frequency must be positive.")
+    if clf >= chf:
+        raise ValueError("Cut Low Frequency must be less than Cut High Frequency.")
+    if max_gap < 0:
+        raise ValueError("Max gap must be non-negative.")
+    if min_duration < 0:
+        raise ValueError("Min duration must be non-negative.")
+    if max_duration < min_duration:
+        raise ValueError("Max duration must not be lower than min duration.")
+
+    return {
+        "model_path": model_path,
+        "recordings": recordings,
+        "saving_folder": saving_folder,
+        "start_time": start_time,
+        "end_time": end_time,
+        "batch_size": batch_size,
+        "save": bool(save),
+        "save_p": bool(save_p),
+        "extract": bool(extract),
+        "max_gap": max_gap,
+        "min_duration": min_duration,
+        "max_duration": max_duration,
+        "max_workers": max_workers,
+        "specific_files_path": specific_files_path,
+        "spectrogram": spectrogram,
+        "CLF": clf,
+        "CHF": chf,
+        "image_norm": bool(image_norm),
+        "threshold": threshold,
+    }
+
+
+class QueueWriter:
+    """File-like writer that splits complete lines into a thread-safe queue."""
+
+    def __init__(self, queue_obj):
+        self.queue = queue_obj
+        self.buffer = ""
+
+    def write(self, msg):
+        self.buffer += msg.replace("\r", "\n")
+        if "\n" in self.buffer:
+            lines = self.buffer.split("\n")
+            for line in lines[:-1]:
+                if line.strip():
+                    self.queue.put(line.strip())
+            self.buffer = lines[-1]
+
+    def flush(self):
+        if self.buffer.strip():
+            self.queue.put(self.buffer.strip())
+            self.buffer = ""
 
 
 class ModernUI:
@@ -122,7 +263,7 @@ class ModernUI:
         style.map("TScrollbar",
                   background=[("pressed", "#c1c1c1"), ("active", "#d6d6d6")])
 
-class AnimatedProgress(ttk.Frame):
+class AnimatedProgress(_FrameBase):
     """Custom progress widget with percentage display and animation"""
 
     def __init__(self, master, **kwargs):
@@ -160,6 +301,10 @@ class AnimatedProgress(ttk.Frame):
         if status_text:
             self.status_label.config(text=status_text)
 
+    def set_status(self, status_text):
+        """Update status text without resetting progress percentage."""
+        self.status_label.config(text=status_text)
+
     def stop(self, status_text="Complete", reset=True):
         """Stop the progress animation"""
         self.progressbar.stop()
@@ -183,7 +328,12 @@ class TooltipManager:
         if self.tip_window or not text:
             return
 
-        x, y, _, _ = widget.bbox("insert")
+        x, y = 0, widget.winfo_height()
+        try:
+            bx, by, _, _ = widget.bbox("insert")
+            x, y = bx, by
+        except (tk.TclError, AttributeError):
+            pass
         x += widget.winfo_rootx() + 25
         y += widget.winfo_rooty() + 25
 
@@ -221,10 +371,12 @@ class TooltipManager:
 
 class ProcessingGUI:
     def __init__(self, root):
+        if tk is None:
+            raise RuntimeError("tkinter is required to launch the inference GUI.")
         self.root = root
         self.root.title("Whistle Extractor")
-        self.root.geometry("800x700")
-        self.root.minsize(800, 900)
+        self.root.geometry("840x760")
+        self.root.minsize(720, 600)
 
         # Apply modern styling
         ModernUI.setup_styles()
@@ -358,9 +510,8 @@ class ProcessingGUI:
             paths_frame,
             "Model Path:",
             default_model_path,
-            lambda: self.browse_file(self.model_entry, "Select Model File",
-                                   [("Keras Model", "*.keras;*.h5"), ("All files", "*.*")]),
-            "Path to the trained model file (.keras or .h5)"
+            lambda: self.browse_file(self.model_entry, "Select Model File", MODEL_FILETYPES),
+            "Path to the trained model file (.keras, .h5, .pt, or .pth)"
         )
 
         # Recordings folder
@@ -426,6 +577,7 @@ class ProcessingGUI:
         # Checkboxes for output options
         self.save_var = tk.BooleanVar(value=False)
         self.save_p_var = tk.BooleanVar(value=True)
+        self.extract_var = tk.BooleanVar(value=False)
 
         self.save_all_checkbutton = ttk.Checkbutton(  # Store the widget as instance variable
             output_frame,
@@ -447,6 +599,17 @@ class ProcessingGUI:
         self.tooltip_manager.add_tooltip(
             self.save_positives_checkbutton, # Use the widget here for tooltip as well
             "Save spectrograms only for segments with positive whistle detections"
+        )
+
+        self.extract_checkbutton = ttk.Checkbutton(
+            output_frame,
+            text="Extract detected whistle sequences (.wav clips)",
+            variable=self.extract_var
+        )
+        self.extract_checkbutton.pack(anchor="w", pady=5)
+        self.tooltip_manager.add_tooltip(
+            self.extract_checkbutton,
+            "After detection, group positive windows into sequences and save audio clips"
         )
 
     def create_advanced_settings_section(self):
@@ -503,21 +666,40 @@ class ProcessingGUI:
             "Maximum number of parallel processing threads. Higher values use more CPU"
         )
 
-        # Frequency settings
-        freq_frame = ttk.LabelFrame(self.advanced_container, text="Frequency Settings",
+        # Frequency & spectrogram settings
+        freq_frame = ttk.LabelFrame(self.advanced_container, text="Spectrogram & Frequency Settings",
                                   padding=10, style="TLabelframe")
         freq_frame.pack(fill=tk.X, pady=5)
 
         freq_frame.columnconfigure(1, weight=1)
 
+        # Spectrogram preset
+        ttk.Label(freq_frame, text="Spectrogram Preset:").grid(
+            row=0, column=0, sticky="w", pady=5, padx=5
+        )
+
+        self.spectrogram_var = tk.StringVar(value="paper")
+        self.spectrogram_combo = ttk.Combobox(
+            freq_frame,
+            textvariable=self.spectrogram_var,
+            values=("paper", "legacy"),
+            state="readonly",
+        )
+        self.spectrogram_combo.grid(row=0, column=1, sticky="ew", padx=5, pady=5)
+        self.spectrogram_combo.bind("<<ComboboxSelected>>", self.on_spectrogram_change)
+        self.tooltip_manager.add_tooltip(
+            self.spectrogram_combo,
+            "paper: 0.4 s non-overlapping windows, 2-22 kHz. legacy: 0.8 s windows every 0.4 s, 3-20 kHz"
+        )
+
         # Cut low frequency
         ttk.Label(freq_frame, text="Cut Low Frequency (kHz):").grid(
-            row=0, column=0, sticky="w", pady=5, padx=5
+            row=1, column=0, sticky="w", pady=5, padx=5
         )
 
         self.clf_entry = ttk.Entry(freq_frame)
         self.clf_entry.insert(0, "2")  # 2-22 kHz: band of the OpenWhistle paper
-        self.clf_entry.grid(row=0, column=1, sticky="ew", padx=5, pady=5)
+        self.clf_entry.grid(row=1, column=1, sticky="ew", padx=5, pady=5)
         self.tooltip_manager.add_tooltip(
             self.clf_entry,
             "Lower frequency cutoff in kHz. Frequencies below this will be filtered out"
@@ -525,15 +707,48 @@ class ProcessingGUI:
 
         # Cut high frequency
         ttk.Label(freq_frame, text="Cut High Frequency (kHz):").grid(
-            row=1, column=0, sticky="w", pady=5, padx=5
+            row=2, column=0, sticky="w", pady=5, padx=5
         )
 
         self.chf_entry = ttk.Entry(freq_frame)
         self.chf_entry.insert(0, "22")
-        self.chf_entry.grid(row=1, column=1, sticky="ew", padx=5, pady=5)
+        self.chf_entry.grid(row=2, column=1, sticky="ew", padx=5, pady=5)
         self.tooltip_manager.add_tooltip(
             self.chf_entry,
             "Upper frequency cutoff in kHz. Frequencies above this will be filtered out"
+        )
+
+        # Extraction sequence settings
+        seq_frame = ttk.LabelFrame(self.advanced_container, text="Extraction Sequence Rules",
+                                 padding=10, style="TLabelframe")
+        seq_frame.pack(fill=tk.X, pady=5)
+        seq_frame.columnconfigure(1, weight=1)
+
+        ttk.Label(seq_frame, text="Max Gap (seconds):").grid(row=0, column=0, sticky="w", pady=5, padx=5)
+        self.max_gap_entry = ttk.Entry(seq_frame)
+        self.max_gap_entry.insert(0, "6")
+        self.max_gap_entry.grid(row=0, column=1, sticky="ew", padx=5, pady=5)
+        self.tooltip_manager.add_tooltip(
+            self.max_gap_entry,
+            "Detections separated by less than this gap are grouped into one clip"
+        )
+
+        ttk.Label(seq_frame, text="Min Duration (seconds):").grid(row=1, column=0, sticky="w", pady=5, padx=5)
+        self.min_duration_entry = ttk.Entry(seq_frame)
+        self.min_duration_entry.insert(0, "2")
+        self.min_duration_entry.grid(row=1, column=1, sticky="ew", padx=5, pady=5)
+        self.tooltip_manager.add_tooltip(
+            self.min_duration_entry,
+            "Sequences shorter than this duration are dropped when extracting clips"
+        )
+
+        ttk.Label(seq_frame, text="Max Duration (seconds):").grid(row=2, column=0, sticky="w", pady=5, padx=5)
+        self.max_duration_entry = ttk.Entry(seq_frame)
+        self.max_duration_entry.insert(0, "20")
+        self.max_duration_entry.grid(row=2, column=1, sticky="ew", padx=5, pady=5)
+        self.tooltip_manager.add_tooltip(
+            self.max_duration_entry,
+            "Longer detection runs are split into clips of at most this duration"
         )
 
         # Model settings
@@ -679,14 +894,14 @@ class ProcessingGUI:
 
         1. **Setup**:
            - First, click the "Install Dependencies" button if this is your first time running the app.
-           - Select a model file (.keras or .h5 format) or use the default.
-           - Choose the folder containing your audio recordings.
+           - Select a model file (.keras, .h5, .pt, or .pth) or use the default.
+           - Choose the folder containing your audio recordings (.wav or .flac).
            - Select where you want to save the processed results.
 
         2. **Configure Options**:
            - Set the time range to process (leave End Time empty to process the entire file).
-           - Choose whether to save all spectrograms or only positive detections.
-           - Adjust advanced settings if needed.
+           - Choose whether to save spectrograms and/or extract detected whistle sequences as .wav clips.
+           - Adjust advanced settings (spectrogram preset, frequency bounds, sequence rules) if needed.
 
         3. **Run**:
            - Click "Start Processing" to begin the analysis.
@@ -711,18 +926,15 @@ class ProcessingGUI:
         about_text = """
         # About Whistle Extractor
 
-        **Version**: 1.0
+        **Version**: 2.0
 
-        **Description**: This application is designed to automatically detect and extract whistle sounds from audio recordings. It utilizes a machine learning model trained to identify whistle patterns in spectrograms.
+        **Description**: This application detects and extracts dolphin whistles from audio recordings using deep neural networks (Keras .keras/.h5 or PyTorch .pt/.pth).
 
         **Developed by**: Alexis Emanuelli
 
-        **License**: It's for you baby
+        **Repository**: https://github.com/AEmanuelli/DolphinWhistleExtractor
 
         **Disclaimer**: This software is provided as is, without warranty of any kind. Use it at your own risk.
-
-        ---
-        **For support or more information, please visit [Your Website/Repository Link (Optional)]**
         """
         about_label = ttk.Label(about_frame, text=about_text, justify=tk.LEFT)
         about_label.pack(fill=tk.BOTH, expand=True)
@@ -808,6 +1020,16 @@ class ProcessingGUI:
             self.advanced_container.pack_forget()
             self.adv_button.config(text="▼ Advanced Settings")
 
+    def on_spectrogram_change(self, event=None):
+        """Update default frequency cutoffs when the spectrogram preset changes."""
+        preset = self.spectrogram_var.get()
+        if preset in SPECTROGRAM_DEFAULTS:
+            low, high = SPECTROGRAM_DEFAULTS[preset]
+            self.clf_entry.delete(0, tk.END)
+            self.clf_entry.insert(0, str(int(low) if low.is_integer() else low))
+            self.chf_entry.delete(0, tk.END)
+            self.chf_entry.insert(0, str(int(high) if high.is_integer() else high))
+
     def toggle_specific_files(self):
         """Toggle visibility of specific files container."""
         if self.specific_files_var.get():
@@ -816,7 +1038,7 @@ class ProcessingGUI:
             self.specific_files_container.pack_forget()
 
     def toggle_controls(self, enabled):
-        """Enable or disable interactive controls based on processing state."""
+        """Enable or disable interactive controls based on processing state (main thread only)."""
         state = tk.NORMAL if enabled else tk.DISABLED
         self.run_btn.config(state=state)
         self.install_btn.config(state=state)
@@ -827,96 +1049,56 @@ class ProcessingGUI:
         self.end_time_entry.config(state=state)
         self.save_all_checkbutton.config(state=state)
         self.save_positives_checkbutton.config(state=state)
+        self.extract_checkbutton.config(state=state)
         self.image_norm_checkbutton.config(state=state)
         self.specific_files_checkbutton.config(state=state)
         self.batch_size_entry.config(state=state)
         self.max_workers_entry.config(state=state)
+        self.spectrogram_combo.config(state="readonly" if enabled else tk.DISABLED)
         self.clf_entry.config(state=state)
         self.chf_entry.config(state=state)
+        self.max_gap_entry.config(state=state)
+        self.min_duration_entry.config(state=state)
+        self.max_duration_entry.config(state=state)
         self.threshold_entry.config(state=state)
         self.clear_log_btn.config(state=state)
         self.copy_log_btn.config(state=state)
         self.adv_button.config(state=state)
-        # Remove the incorrect line:
-        # self.notebook.config(state=state)
-
-        # # Disable/Enable notebook tabs instead of notebook itself
-        # notebook_state = "disabled" if not enabled else "normal" # ttk uses "disabled" and "normal" for tab states
-
-        # # Get tab indices (0, 1, 2 for "Settings", "Processing Log", "Help")
-        # for tab_index in range(self.notebook.index("end")): # Iterate through all tabs
-        #     self.notebook.tab(tab_index, state=notebook_state) # Disable/enable each tab
 
     def validate_inputs(self) -> Optional[dict]:
-        """Validate all inputs and return them as a dictionary if valid. 
-        Logs errors to the processing log instead of showing messageboxes.
-        """
+        """Validate all inputs and return them as a dictionary if valid."""
         try:
-            # Path validations
-            model_path = self.model_entry.get().strip()
-            recordings_path = self.recordings_entry.get().strip()
-            saving_folder_path = self.saving_folder_entry.get().strip()
-            specific_files_path = self.specific_files_entry.get().strip() if self.specific_files_var.get() else ""
-
-            if not os.path.exists(model_path):
-                raise ValueError("Model path does not exist.")
-            if not os.path.exists(recordings_path):
-                raise ValueError("Recordings folder does not exist.")
-            if specific_files_path and not os.path.exists(specific_files_path):
-                raise ValueError("Specific files list file does not exist.")
-
-            # Time validations
-            start_time = int(self.start_time_entry.get().strip() or "0")
-            end_time_str = self.end_time_entry.get().strip()
-            end_time = int(end_time_str) if end_time_str else None
-            if start_time < 0:
-                raise ValueError("Start time must be non-negative.")
-            if end_time is not None and end_time <= start_time:
-                raise ValueError("End time must be greater than start time.")
-
-            # Numeric validations
-            batch_size = int(self.batch_size_entry.get().strip())
-            max_workers = int(self.max_workers_entry.get().strip())
-            clf = int(self.clf_entry.get().strip())
-            chf = int(self.chf_entry.get().strip())
-            threshold = float(self.threshold_entry.get().strip())
-
-            if batch_size <= 0:
-                raise ValueError("Batch size must be a positive integer.")
-            if max_workers <= 0:
-                raise ValueError("Max workers must be a positive integer.")
-            if not 0 <= threshold <= 1:
-                raise ValueError("Detection threshold must be between 0.0 and 1.0.")
-            if clf < 0:
-                raise ValueError("Cut Low Frequency must be non-negative.")
-            if chf <= 0:
-                raise ValueError("Cut High Frequency must be positive.")
-            if clf >= chf:
-                raise ValueError("Cut Low Frequency must be less than Cut High Frequency.")
-
-            return {
-                'model_path': model_path,
-                'recordings': recordings_path,
-                'saving_folder': saving_folder_path,
-                'start_time': start_time,
-                'end_time': end_time,
-                'batch_size': batch_size,
-                'save': self.save_var.get(),
-                'save_p': self.save_p_var.get(),
-                'max_workers': max_workers,
-                'specific_files_path': specific_files_path,
-                'CLF': clf,
-                'CHF': chf,
-                'image_norm': self.image_norm_var.get(),
-                'threshold': threshold
-            }
+            return parse_and_validate_inputs(
+                model_path=self.model_entry.get(),
+                recordings=self.recordings_entry.get(),
+                saving_folder=self.saving_folder_entry.get(),
+                start_time_str=self.start_time_entry.get(),
+                end_time_str=self.end_time_entry.get(),
+                batch_size_str=self.batch_size_entry.get(),
+                max_workers_str=self.max_workers_entry.get(),
+                clf_str=self.clf_entry.get(),
+                chf_str=self.chf_entry.get(),
+                threshold_str=self.threshold_entry.get(),
+                spectrogram=self.spectrogram_var.get(),
+                save=self.save_var.get(),
+                save_p=self.save_p_var.get(),
+                extract=self.extract_var.get(),
+                max_gap_str=self.max_gap_entry.get(),
+                min_duration_str=self.min_duration_entry.get(),
+                max_duration_str=self.max_duration_entry.get(),
+                image_norm=self.image_norm_var.get(),
+                use_specific_files=self.specific_files_var.get(),
+                specific_files_path=self.specific_files_entry.get(),
+            )
         except ValueError as e:
-            error_message = f"Input Error: Invalid input values - {str(e)}" # Create error message
-            self.log_message(f"ERROR: {error_message}") # Log the error
-            return None # Return None to indicate validation failure
-        except Exception as e: # Catch other potential errors during conversion
-            error_message = f"Input Error: Unexpected input error - {str(e)}"
+            error_message = f"Invalid input values: {e}"
             self.log_message(f"ERROR: {error_message}")
+            messagebox.showerror("Input Error", error_message)
+            return None
+        except Exception as e:
+            error_message = f"Unexpected input error: {e}"
+            self.log_message(f"ERROR: {error_message}")
+            messagebox.showerror("Input Error", error_message)
             return None
     def run_process(self):
         """Run the main processing function with enhanced user feedback"""
@@ -968,15 +1150,14 @@ class ProcessingGUI:
         self.log_message(f"Model: {inputs['model_path']}")
         self.log_message(f"Input folder: {inputs['recordings']}")
         self.log_message(f"Output folder: {inputs['saving_folder']}")
+        self.log_message(f"Spectrogram: {inputs['spectrogram']} ({inputs['CLF']}-{inputs['CHF']} kHz)")
         self.log_message(f"Time range: {inputs['start_time']}s to {inputs['end_time'] or 'end'}")
 
-        # Update progress bar status
+        # Disable controls on the main thread before spawning worker thread
+        self.toggle_controls(False)
         self.progress_bar.start_indeterminate("Initializing processing...")
 
         def process_thread():
-            # Disable controls during processing
-            self.toggle_controls(False)
-
             # Progress updater function that can be called from the processing module
             def update_progress(percent, status_text=None):
                 self.output_queue.put(("progress", percent))
@@ -984,36 +1165,20 @@ class ProcessingGUI:
                     self.output_queue.put(("status", status_text))
                     self.output_queue.put(status_text)
 
-            # Create a custom writer that queues printed messages for the log
-            class QueueWriter:
-                def __init__(self, queue_obj):
-                    self.queue = queue_obj
-                    self.buffer = ""
-
-                def write(self, msg):
-                    # Buffer the message until we get a newline
-                    self.buffer += msg
-                    if '\n' in self.buffer:
-                        lines = self.buffer.split('\n')
-                        for line in lines[:-1]:
-                            if line.strip():  # Only queue non-empty messages
-                                self.queue.put(line.strip())
-                        self.buffer = lines[-1]
-
-                def flush(self):
-                    if self.buffer.strip():
-                        self.queue.put(self.buffer.strip())
-                        self.buffer = ""
-
-            # Redirect both stdout and stderr
+            # Redirect both stdout and stderr and temporarily route logging to the log queue
             qw = QueueWriter(self.output_queue)
             original_stdout = sys.stdout
             original_stderr = sys.stderr
             sys.stdout = qw
             sys.stderr = qw
-            # Show the pipeline's log messages (per-file results, failures) in the log tab
             import logging
-            logging.basicConfig(level=logging.INFO, stream=qw, format='%(levelname)s - %(message)s', force=True)
+            root_logger = logging.getLogger()
+            previous_handlers = list(root_logger.handlers)
+            previous_level = root_logger.level
+            log_handler = logging.StreamHandler(qw)
+            log_handler.setFormatter(logging.Formatter('%(levelname)s - %(message)s'))
+            root_logger.handlers = [log_handler]
+            root_logger.setLevel(logging.INFO)
 
             try:
                 # Import the processing module here to avoid any import errors
@@ -1021,6 +1186,7 @@ class ProcessingGUI:
                 # (also lets the GUI start before the dependencies are installed)
                 try:
                     from predict_and_extract_online import process_predict_extract
+                    from process_predictions import process_prediction_files_in_folder
                 except ImportError as e:
                     error_msg = (f"Could not import the processing module.\n"
                                 f"Error: {str(e)}\n\n"
@@ -1030,11 +1196,9 @@ class ProcessingGUI:
                     self.root.after(0, messagebox.showerror, "Import Error", error_msg)
                     return
 
-                # Set up a basic progress reporter for the processing function
                 self.output_queue.put("Starting audio processing pipeline...")
 
-                # Call the actual processing function
-                process_predict_extract(
+                results = process_predict_extract(
                     recording_folder_path=inputs['recordings'],
                     saving_folder=inputs['saving_folder'],
                     cut_low_freq=inputs['CLF'],
@@ -1048,34 +1212,68 @@ class ProcessingGUI:
                     model_path=inputs['model_path'],
                     binary_threshold=inputs['threshold'],
                     max_workers=inputs['max_workers'],
-                    specific_files=inputs['specific_files']
+                    specific_files=inputs['specific_files'],
+                    progress_callback=update_progress,
+                    spectrogram=inputs['spectrogram'],
                 )
 
-                # Add a completion message to the log
-                self.output_queue.put("\nProcessing completed successfully!")
+                if inputs['extract']:
+                    self.output_queue.put(("status", "Extracting audio clips..."))
+                    self.output_queue.put("Extracting detected whistle sequences...")
+                    process_prediction_files_in_folder(
+                        inputs['saving_folder'],
+                        inputs['recordings'],
+                        max_workers=inputs['max_workers'] or 4,
+                        audio_only=True,
+                        max_gap=inputs['max_gap'],
+                        min_duration=inputs['min_duration'],
+                        max_duration=inputs['max_duration'],
+                    )
+                    self.output_queue.put("Audio extraction completed.")
 
-                # Create a success message with the output path
-                success_msg = (f"Processing completed successfully!\n\n"
-                            f"Results are saved in:\n{inputs['saving_folder']}")
+                failed = sorted(name for name, count in results.items() if count is None)
+                detections = sum(count or 0 for count in results.values())
+                processed = len(results) - len(failed)
 
-                # Show the success message with an option to open the folder
-                def show_success_with_open_option():
-                    result = messagebox.askquestion("Success",
-                                        f"{success_msg}\n\nWould you like to open the output folder?",
-                                        icon='info')
-                    if result == 'yes':
-                        try:
-                            if sys.platform == 'win32':
-                                os.startfile(inputs['saving_folder'])
-                            elif sys.platform == 'darwin':  # macOS
-                                subprocess.call(['open', inputs['saving_folder']])
-                            else:  # Linux
-                                subprocess.call(['xdg-open', inputs['saving_folder']])
-                        except Exception as e:
-                            messagebox.showerror("Error", f"Could not open folder: {str(e)}")
+                if not results:
+                    summary_msg = "No new audio files to process (already processed or none found)."
+                    self.output_queue.put(summary_msg)
+                    self.root.after(0, messagebox.showinfo, "Nothing to Process", summary_msg)
+                elif failed:
+                    warn_msg = (
+                        f"Processed {processed} file(s) ({detections} detection(s)), "
+                        f"but {len(failed)} file(s) failed:\n{', '.join(failed)}"
+                    )
+                    self.output_queue.put(f"WARNING: {warn_msg}")
+                    self.root.after(0, messagebox.showwarning, "Completed with Errors", warn_msg)
+                else:
+                    self.output_queue.put(
+                        f"\nProcessing completed successfully! ({processed} file(s), {detections} detection(s))"
+                    )
+                    success_msg = (
+                        f"Processing completed successfully!\n\n"
+                        f"Processed {processed} file(s): {detections} positive window(s).\n"
+                        f"Results are saved in:\n{inputs['saving_folder']}"
+                    )
 
-                # Schedule the success dialog to show from the main thread
-                self.root.after(0, show_success_with_open_option)
+                    def show_success_with_open_option():
+                        result = messagebox.askquestion(
+                            "Success",
+                            f"{success_msg}\n\nWould you like to open the output folder?",
+                            icon='info'
+                        )
+                        if result == 'yes':
+                            try:
+                                if sys.platform == 'win32':
+                                    os.startfile(inputs['saving_folder'])
+                                elif sys.platform == 'darwin':
+                                    subprocess.call(['open', inputs['saving_folder']])
+                                else:
+                                    subprocess.call(['xdg-open', inputs['saving_folder']])
+                            except Exception as e:
+                                messagebox.showerror("Error", f"Could not open folder: {str(e)}")
+
+                    self.root.after(0, show_success_with_open_option)
 
             except Exception as e:
                 # Create detailed error message
@@ -1145,9 +1343,11 @@ class ProcessingGUI:
                 self.root.after(0, show_error_dialog)
 
             finally:
-                # Restore original stdout and stderr
+                qw.flush()
                 sys.stdout = original_stdout
                 sys.stderr = original_stderr
+                root_logger.handlers = previous_handlers
+                root_logger.setLevel(previous_level)
 
                 # Reset UI state
                 self.root.after(0, self.progress_bar.stop, "Ready")
@@ -1173,7 +1373,7 @@ class ProcessingGUI:
         self.toggle_controls(False)
 
         def install_thread():
-            error_output = ""
+            captured_lines = []
             try:
                 process = subprocess.Popen(
                     [sys.executable, "-m", "pip", "install", "-r", requirements_path,
@@ -1186,6 +1386,7 @@ class ProcessingGUI:
                 )
 
                 for line in process.stdout:
+                    captured_lines.append(line.rstrip())
                     self.output_queue.put(line) # Queue output for log
 
                 process.wait()
@@ -1195,10 +1396,9 @@ class ProcessingGUI:
                     self.root.after(0, messagebox.showinfo, "Success",
                                 "Dependencies installed successfully!")
                 else:
-                    while not self.output_queue.empty():
-                        error_output += self.output_queue.get() + "\n"
+                    error_output = "\n".join(captured_lines)
                     error_output += f"\nInstallation failed with return code: {process.returncode}"
-                    self.output_queue.put(error_output) # Log the full error
+                    self.output_queue.put(f"Installation failed with return code: {process.returncode}")
                     self.output_queue.put("=== Dependency Installation Failed ===")
 
                     def show_install_error_dialog(error_details):
@@ -1256,7 +1456,7 @@ class ProcessingGUI:
                 if isinstance(message, tuple) and message[0] == "progress":
                     self.progress_bar.set_progress(message[1])
                 elif isinstance(message, tuple) and message[0] == "status":
-                    self.progress_bar.stop(status_text=message[1])
+                    self.progress_bar.set_status(message[1])
                 else:
                     self.log_message(message)
         except queue.Empty:
@@ -1287,6 +1487,8 @@ class ProcessingGUI:
         self.log_message("Log copied to clipboard.")
 
 if __name__ == "__main__":
+    if tk is None:
+        raise SystemExit("tkinter is required to run the GUI. Install python3-tk or use Predict_and_extract/main.py.")
     root = tk.Tk()
     app = ProcessingGUI(root)
     root.mainloop()

@@ -224,3 +224,45 @@ def test_blind_agreement_matches_sklearn():
     assert low <= entry["rate"] <= high
     assert entry["implied_label_errors"][0] == pytest.approx(round(entry["rate"] * 3000, 1))
     assert lr.wilson_interval(0, 50)[0] == 0 and lr.wilson_interval(50, 50)[1] == 1
+
+    # Extra blind_ids not present in key_rows are safely ignored
+    extra = dict(first, b999="whistle")
+    assert lr.blind_agreement(key, {"x": extra, "y": second})["annotators"]["x"]["random_correct"]["definite"] == entry["definite"]
+
+
+def test_corrected_labels_deduplicates_and_excludes_empty_verdicts(cache, tmp_path):
+    cache_dir, rows = cache
+    labels = np.array([r["label"] for r in rows["validation"]])
+    a_json = tmp_path / "a.json"
+    b_json = tmp_path / "b.json"
+    # Two exports pointing at v00000: must only flip once (never double-flip); v00001 empty verdict excludes
+    a_json.write_text(json.dumps([
+        {"id": "v00000", "verdict": "label"},
+        {"id": "v00001", "verdict": "", "tags": ["note_only"]},
+        "ignored_non_dict_entry",
+    ]))
+    b_json.write_text(json.dumps([
+        {"id": "v00000", "verdict": "label"},
+    ]))
+    out = tmp_path / "out_dedup"
+    run = fake_run(tmp_path / "run_dedup", np.where(labels == 1, 0.9, 0.1))
+    lr.main(["--cache_dir", str(cache_dir), "correct", "--verdicts", str(a_json), str(b_json),
+             "--runs", run, "--out", str(out)])
+    new = np.load(out / "validation_labels_corrected.npy")
+    keep = np.load(out / "validation_keep.npy")
+    assert new[0] == 1 - labels[0]
+    assert not keep[1] and keep[0]
+
+
+def test_agreement_creates_parent_dir(tmp_path):
+    key_csv = tmp_path / "key.csv"
+    with open(key_csv, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["blind_id", "index_in_split", "source", "label", "recording", "onset", "offset", "file_name"])
+        w.writerow(["b000", "0", "random_correct", "whistle", "rec", "0.0", "0.4", "r.wav"])
+        w.writerow(["b001", "1", "random_correct", "noise", "rec", "0.4", "0.8", "r.wav"])
+    ans_a = tmp_path / "ann_a.json"
+    ans_a.write_text(json.dumps([{"id": "b000", "a": "whistle"}, {"id": "b001", "a": "noise"}]))
+    out_json = tmp_path / "nested" / "agree" / "report.json"
+    assert lr.main(["agreement", "--key", str(key_csv), "--answers", f"alice={ans_a}", "--out", str(out_json)]) == 0
+    assert out_json.exists()

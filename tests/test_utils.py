@@ -210,3 +210,60 @@ def test_build_sequences_paper_rule():
 
     # custom rule: no grouping across 1 s gaps, keep everything
     assert utils.build_sequences([(0, 0.4), (2, 2.4)], max_gap=1, min_duration=0) == [(0, 0.4), (2, 2.4)]
+
+
+def test_flac_loading_and_legacy_float_scaling(tmp_path):
+    sf = pytest.importorskip("soundfile")
+    sig = make_signal(duration=1.0)
+    wav_path = tmp_path / "sample.wav"
+    flac_path = tmp_path / "sample.flac"
+    wavfile.write(str(wav_path), SAMPLE_RATE, sig)
+    sf.write(str(flac_path), sig, SAMPLE_RATE)
+
+    fs_w, x_w = utils.load_audio(str(wav_path))
+    fs_f, x_f = utils.load_audio(str(flac_path))
+    assert fs_w == fs_f == SAMPLE_RATE
+    assert x_w.shape == x_f.shape and x_f.ndim == 1
+
+    # stereo FLAC takes channel 0 like WAV
+    stereo = np.stack([sig, np.zeros_like(sig)], axis=1)
+    flac_stereo = tmp_path / "stereo.flac"
+    sf.write(str(flac_stereo), stereo, SAMPLE_RATE)
+    _, x_st = utils.load_audio(str(flac_stereo))
+    assert x_st.ndim == 1 and np.allclose(x_st, x_f, atol=1e-4)
+
+    # float FLAC under LEGACY_SPECTROGRAM scales up to int16 range
+    _, leg_w = utils.prepare_audio(x_w, fs_w, utils.LEGACY_SPECTROGRAM)
+    _, leg_f = utils.prepare_audio(x_f, fs_f, utils.LEGACY_SPECTROGRAM)
+    assert np.allclose(leg_f, leg_w.astype(np.float32), atol=2.0)
+
+
+def test_wav_to_spec_and_librosa_and_video_helpers(tmp_path):
+    pytest.importorskip("librosa")
+    sig = make_signal(duration=1.0)
+    wav_path = tmp_path / "Exp_01_Aug_2023_0845_channel_1.wav"
+    wavfile.write(str(wav_path), SAMPLE_RATE, sig)
+
+    s1, _, t1 = utils.wav_to_spec(str(wav_path), window_ms=20.0, stride_ms=10.0)
+    s2, _, t2 = utils.wav_to_spec(str(wav_path), window_ms=20.0, stride_ms=5.0)
+    assert s1.shape[1] == len(t1) and s2.shape[1] == len(t2) and len(t2) > len(t1)
+
+    s_l, f_l, t_l = utils.wav_to_spec_librosa(str(wav_path), window_ms=10.0, stride_ms=5.0)
+    assert len(f_l) == s_l.shape[0] and len(t_l) == s_l.shape[1] and t_l[1] - t_l[0] == pytest.approx(0.005, abs=1e-3)
+
+    # trouver_fichier_video skips directories and finds basename-matching MP4
+    (tmp_path / "Exp_01_Aug_2023_0845_dir.mp4").mkdir()
+    vid = tmp_path / "Exp_01_Aug_2023_0845_cam.mp4"
+    vid.write_bytes(b"")
+    assert utils.trouver_fichier_video("Exp_01_Aug_2023_0845_channel_1", str(tmp_path)) == str(vid)
+    assert utils.trouver_fichier_video("short", str(tmp_path)) is None
+
+
+def test_spectrogram_and_window_starts_validate_inputs():
+    with pytest.raises(ValueError, match="no FFT bins"):
+        utils.spectrogram_image(
+            np.zeros(38400, dtype=np.float32), 96000,
+            utils.SpectrogramSettings(cut_low_frequency=50.0, cut_high_frequency=60.0),
+        )
+    with pytest.raises(ValueError, match="start_time"):
+        utils.window_starts(96000, 96000, start_time=-1.0)

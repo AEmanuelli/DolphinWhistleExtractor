@@ -19,3 +19,13 @@ def test_howmanywhistlesinthisfile(tmp_path):
     )
     assert howmanywhistlesinthisfile(str(path)) == 2
     assert howmanywhistlesinthisfile(str(tmp_path / "missing.csv")) == -1
+
+
+def test_howmanywhistlesinthisfile_handles_unsorted_float_tolerance_and_2col(tmp_path):
+    path = tmp_path / "p2.csv"
+    path.write_text(
+        "start,end\n"
+        "0.400000000001,0.8\n"
+        "0.0,0.4\n"
+    )
+    assert howmanywhistlesinthisfile(str(path)) == 1

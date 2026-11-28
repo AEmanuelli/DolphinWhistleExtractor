@@ -52,6 +52,8 @@ source venv/bin/activate  # On Windows: venv\Scripts\activate
 4. Install dependencies:
 ```bash
 pip install -r requirements.txt
+# or via pyproject.toml with optional PyTorch / training extras:
+pip install -e ".[torch]"   # or ".[train]"
 ```
    (or use the "Install Dependencies" button of the inference GUI)
 
@@ -64,10 +66,10 @@ python Predict_and_extract/GUIs/GUI_inference.py
 ```
 
 In the GUI:
-- Select the model (defaults to `models/base_MobileNetV2.keras`)
+- Select the model (defaults to `models/base_MobileNetV2.keras`; accepts `.keras`, `.h5`, `.pt`, `.pth`)
 - Choose the input folder containing the recordings (`.wav` or `.flac`)
 - Select the output folder for results
-- Configure processing parameters (start/end times, batch size, frequency cutoffs CLF/CHF, image normalization)
+- Configure processing parameters (spectrogram preset `paper`/`legacy`, start/end times, batch size, frequency cutoffs CLF/CHF, image normalization, and optional `--extract` sequence extraction)
 - Click "Start Processing"
 
 ### Command line
@@ -99,7 +101,7 @@ Main options:
 | `--CLF` / `--CHF` | `2` / `22` | Frequency band (kHz) shown in the spectrograms (`3` / `20` with `--spectrogram legacy`) |
 | `--threshold` | `0.5` | Minimum score for a window to count as a whistle |
 | `--image_norm` | off | Divide images by 255. Only for models trained on normalized images: **not** the bundled ones |
-| `--save_p` / `--save` | off | Save positive / all spectrogram images |
+| `--save_p` / `--save` | off | Save positive / all spectrogram images (on by default in `GUI_inference.py` and `process_predict_extract()`; off on the CLI unless `--save_p` is passed) |
 | `--extract` | off | Cut the detected whistle sequences out of the recordings (audio clips) |
 | `--max_gap` / `--min_duration` / `--max_duration` | `6` / `2` / `20` | Sequence rule for `--extract`, in seconds (see below) |
 | `--specific_files` | – | Text file listing the recordings to process (one name per line) |
@@ -162,10 +164,10 @@ the images are the same as those of the
 └── requirements.txt
 ```
 
-> **Note** — `maintenance.py`, `Show_newly_detected_stuff.py`, `prepare_audio.py`, `test.py`, `predict_online.py`
-> and the older `Train_model/` scripts (all but `train_openwhistle.py`, `evaluate_models.py` and `label_review.py`) are research
-> scripts kept for reference: they contain paths specific to the original analysis machines and must be adapted
-> before use.
+> **Note** — `maintenance.py`, `Show_newly_detected_stuff.py`, `prepare_audio.py`, `test.py`, `predict_online.py`,
+> `Predict_and_extract/model.tflite` (legacy TFLite export from `pipeline.ipynb`), and the older `Train_model/` scripts
+> (all but `train_openwhistle.py`, `evaluate_models.py` and `label_review.py`) are research artifacts kept for reference:
+> the legacy scripts contain paths specific to the original analysis machines and must be adapted before use.
 
 ## 📊 Model evaluation
 
@@ -185,7 +187,7 @@ train / validation splits (2021-2024). Threshold 0.5; the 95% interval of the ac
 Reproduce with:
 
 ```bash
-pip install pyarrow            # in addition to requirements.txt
+pip install "pyarrow<20"       # in addition to requirements.txt (pyarrow<20 keeps NumPy 1.x compatibility)
 python Train_model/evaluate_models.py                                  # the Keras models of models/
 python Train_model/evaluate_models.py --models model_vgg_final_best.pt # the paper's VGG16 (needs torch, torchvision)
 python Train_model/evaluate_models.py --source pipeline                # spectrograms recomputed from the audio
@@ -227,7 +229,7 @@ configuration, test (16,708, 2019–2020) once, for the chosen model. The datase
 computes, so a trained checkpoint is used directly by `main.py` and the GUI.
 
 ```bash
-pip install torch torchvision pyarrow           # in addition to requirements.txt
+pip install torch torchvision "pyarrow<20"       # in addition to requirements.txt
 python Train_model/train_openwhistle.py prepare  # download (~4 GB) and decode the dataset once
 
 # one run: ImageNet-pretrained MobileNetV2 with time shifts and SpecAugment masks
