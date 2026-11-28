@@ -148,33 +148,49 @@ def load_split(split, cache_dir, in_memory=True, frontend="paper"):
     return images, labels, recordings
 
 
+class _ChunkDataset:
+    """Index chunks of uint8 images and labels without copying the whole array."""
+
+    def __init__(self, images, labels, order):
+        self.images = images
+        self.labels = labels
+        self.order = order
+
+    def __len__(self):
+        return len(self.order)
+
+    def __getitem__(self, i):
+        import torch
+
+        index = np.sort(self.order[i])  # sorted reads are faster on a memmap
+        return torch.from_numpy(np.ascontiguousarray(self.images[index])), torch.from_numpy(self.labels[index])
+
+
 class Batches:
     """
     Batches of (uint8 images, targets) read by a background worker pool. ``indices`` restricts the batches
     to these windows (a subset without copying the images); ``targets`` is indexed like ``images``.
     """
 
-    def __init__(self, images, labels, batch_size, shuffle, seed=0, workers=3, indices=None):
-        import torch
-        from torch.utils.data import DataLoader, Dataset
-
-        class _Dataset(Dataset):
-            def __init__(self, order):
-                self.order = order
-
-            def __len__(self):
-                return len(self.order)
-
-            def __getitem__(self, i):
-                index = np.sort(self.order[i])  # sorted reads are faster on a memmap
-                return torch.from_numpy(np.ascontiguousarray(images[index])), torch.from_numpy(labels[index])
+    def __init__(self, images, labels, batch_size, shuffle, seed=0, workers=None, indices=None, pin_memory=False):
+        from torch.utils.data import DataLoader
 
         rng = np.random.default_rng(seed)
         indices = np.arange(len(labels)) if indices is None else np.asarray(indices)
         order = rng.permutation(indices) if shuffle else indices
         chunks = [order[i:i + batch_size] for i in range(0, len(order), batch_size)]
-        self.loader = DataLoader(_Dataset(chunks), batch_size=None, shuffle=False, num_workers=workers,
-                                 pin_memory=True, persistent_workers=False)
+        if workers is None:
+            # Only memmap-backed datasets need background reader processes; for in-memory
+            # arrays indexing directly avoids IPC overhead and fork-after-threadpool hangs
+            # (e.g. after pyarrow/librosa/torch imports in the same process).
+            is_memmap = isinstance(images, np.memmap)
+            workers = (
+                min(2, os.cpu_count() or 1)
+                if (is_memmap and sys.platform not in ("win32", "darwin") and len(chunks) > 1)
+                else 0
+            )
+        self.loader = DataLoader(_ChunkDataset(images, labels, chunks), batch_size=None, shuffle=False,
+                                 num_workers=workers, pin_memory=bool(pin_memory), persistent_workers=False)
 
     def __iter__(self):
         return iter(self.loader)
@@ -199,25 +215,29 @@ def augment(x, config, generator=None):
     device = x.device
     if config.get("time_shift", 0) > 0:
         max_shift = int(config["time_shift"] * width)
-        shifts = torch.randint(-max_shift, max_shift + 1, (n,), device=device)
-        columns = (torch.arange(width, device=device)[None, :] - shifts[:, None]) % width
-        x = torch.gather(x, 3, columns[:, None, None, :].expand(n, 1, height, width))
+        if max_shift > 0:
+            shifts = torch.randint(-max_shift, max_shift + 1, (n,), device=device, generator=generator)
+            columns = (torch.arange(width, device=device)[None, :] - shifts[:, None]) % width
+            x = torch.gather(x, 3, columns[:, None, None, :].expand(n, 1, height, width))
     if config.get("freq_shift", 0) > 0:
-        max_shift = int(config["freq_shift"] * width / 224)
-        shifts = torch.randint(-max_shift, max_shift + 1, (n,), device=device)
-        rows = (torch.arange(height, device=device)[None, :] - shifts[:, None]).clamp(0, height - 1)
-        x = torch.gather(x, 2, rows[:, None, :, None].expand(n, 1, height, width))
+        max_shift = int(config["freq_shift"] * height / 224)
+        if max_shift > 0:
+            shifts = torch.randint(-max_shift, max_shift + 1, (n,), device=device, generator=generator)
+            rows = (torch.arange(height, device=device)[None, :] - shifts[:, None]).clamp(0, height - 1)
+            x = torch.gather(x, 2, rows[:, None, :, None].expand(n, 1, height, width))
     scale = width / 224  # shifts and masks are given in pixels of the 224x224 images
     mask_width = int(config.get("mask_width", 20) * scale)
-    for axis, count in ((3, config.get("time_masks", 0)), (2, config.get("freq_masks", 0))):
-        size = x.shape[axis]
-        for _ in range(count):
-            widths = torch.randint(0, mask_width + 1, (n,), device=device)
-            starts = (torch.rand(n, device=device) * (size - widths)).long()
-            position = torch.arange(size, device=device)[None, :]
-            mask = (position >= starts[:, None]) & (position < (starts + widths)[:, None])
-            shape = (n, 1, 1, size) if axis == 3 else (n, 1, size, 1)
-            x = torch.where(mask.view(shape), x.mean(dim=(2, 3), keepdim=True), x)
+    if mask_width > 0:
+        for axis, count in ((3, config.get("time_masks", 0)), (2, config.get("freq_masks", 0))):
+            size = x.shape[axis]
+            capped_width = min(mask_width, size)
+            for _ in range(count):
+                widths = torch.randint(0, capped_width + 1, (n,), device=device, generator=generator)
+                starts = (torch.rand(n, device=device, generator=generator) * (size - widths).clamp_min(0)).long()
+                position = torch.arange(size, device=device)[None, :]
+                mask = (position >= starts[:, None]) & (position < (starts + widths)[:, None])
+                shape = (n, 1, 1, size) if axis == 3 else (n, 1, size, 1)
+                x = torch.where(mask.view(shape), x.mean(dim=(2, 3), keepdim=True), x)
     return x
 
 
@@ -284,14 +304,15 @@ def evaluate_scores(model, images, batch_size, device, mean, std, size=224, indi
     """Whistle probability of every image, or of ``indices`` only (the same computation as the pipeline)."""
     import torch
 
+    pin = str(device).startswith("cuda")
     scores = []
     model.eval()
     with torch.inference_mode():
         for batch, _ in Batches(images, np.zeros(len(images), dtype=np.int64), batch_size * 2, shuffle=False,
-                                indices=indices):
+                                indices=indices, pin_memory=pin):
             x, normalise = to_model_input(batch, device, mean, std, size)
             scores.append(torch.softmax(model(normalise(x)).float(), dim=1)[:, 1].cpu().numpy())
-    return np.concatenate(scores)
+    return np.concatenate(scores) if scores else np.empty(0, dtype=np.float32)
 
 
 def binary_log_loss(labels, scores):
@@ -469,6 +490,8 @@ def train_run(config, out_dir, data: Data, device="cuda", log=print, wandb_proje
     if config["train_fraction"] < 1:  # learning-curve / quick runs: a fixed random subset
         train_idx = np.sort(np.random.default_rng(config["seed"]).choice(
             train_idx, int(config["train_fraction"] * len(train_idx)), replace=False))
+    if len(train_idx) == 0:
+        raise ValueError("No training windows remaining after filtering.")
     notes["train_windows"] = int(len(train_idx))
     targets, soft_weight = train_labels, (config["soft_weight"] if config["soft_source"] else 0.0)
     if soft_weight > 0:
@@ -488,6 +511,8 @@ def train_run(config, out_dir, data: Data, device="cuda", log=print, wandb_proje
         targets = np.stack([train_labels, soft], axis=1).astype(np.float32)  # label, soft whistle probability
     val_images, val_labels, _ = data.validation
 
+    is_cuda = str(device).startswith("cuda")
+    amp_enabled = bool(config["amp"] and is_cuda)
     model = torch_models.build_model(config["arch"], pretrained=config["pretrained"]).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config["lr"], weight_decay=config["weight_decay"])
     steps_per_epoch = math.ceil(len(train_idx) / config["batch_size"])
@@ -495,7 +520,7 @@ def train_run(config, out_dir, data: Data, device="cuda", log=print, wandb_proje
     warmup = max(1, int(config["warmup_epochs"] * steps_per_epoch))
     schedule = lambda step: min(1.0, (step + 1) / warmup) * 0.5 * (1 + math.cos(math.pi * min(1.0, step / total_steps)))
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule)
-    scaler = torch.cuda.amp.GradScaler(enabled=config["amp"])
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
     mean = torch.tensor(torch_models.IMAGENET_MEAN, device=device).view(1, 3, 1, 1)
     std = torch.tensor(torch_models.IMAGENET_STD, device=device).view(1, 3, 1, 1)
     criterion = hard_loss(config)
@@ -505,6 +530,7 @@ def train_run(config, out_dir, data: Data, device="cuda", log=print, wandb_proje
         ema = torch.optim.swa_utils.AveragedModel(
             model, avg_fn=lambda averaged, current, count: decay * averaged + (1 - decay) * current, use_buffers=True)
 
+    aug_generator = torch.Generator(device=device).manual_seed(config["seed"])
     history, start_epoch = [], 0
     best = {"val_loss": float("inf")}
     last_path = os.path.join(out_dir, "last.pt")
@@ -513,8 +539,23 @@ def train_run(config, out_dir, data: Data, device="cuda", log=print, wandb_proje
         model.load_state_dict(state["model_state_dict"])
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
+        if "scaler_state_dict" in state:
+            scaler.load_state_dict(state["scaler_state_dict"])
         if ema is not None and "ema_state_dict" in state:
             ema.load_state_dict(state["ema_state_dict"])
+        if "torch_rng_state" in state:
+            torch.random.set_rng_state(state["torch_rng_state"])
+        if is_cuda and "cuda_rng_state" in state:
+            torch.cuda.set_rng_state(state["cuda_rng_state"], device=device)
+        if "aug_rng_state" in state:
+            aug_generator.set_state(state["aug_rng_state"].to(device))
+        if "py_rng_state" in state:
+            py_state = state["py_rng_state"]
+            random.setstate((py_state[0], tuple(py_state[1]), py_state[2]))
+        if "np_rng_state" in state:
+            np_state = state["np_rng_state"]
+            np.random.set_state((np_state[0], np.array(np_state[1], dtype=np.uint32),
+                                 np_state[2], np_state[3], np_state[4]))
         history, best, start_epoch = state["history"], state["best"], state["epoch"]
         log(f"  resumed after epoch {start_epoch}")
 
@@ -527,15 +568,15 @@ def train_run(config, out_dir, data: Data, device="cuda", log=print, wandb_proje
         started, running, seen = time.time(), 0.0, 0
         for step, (batch, batch_targets) in enumerate(Batches(train_images, targets, config["batch_size"],
                                                               shuffle=True, seed=config["seed"] * 1000 + epoch,
-                                                              indices=train_idx)):
+                                                              indices=train_idx, pin_memory=is_cuda)):
             x, normalise = to_model_input(batch, device, mean, std, config["img_size"])
-            x = augment(x, config)
-            batch_targets = batch_targets.to(device, non_blocking=True)
+            x = augment(x, config, generator=aug_generator)
+            batch_targets = batch_targets.to(device, non_blocking=is_cuda)
             y = batch_targets[:, 0].long() if soft_weight > 0 else batch_targets
-            with torch.autocast("cuda", dtype=torch.float16, enabled=config["amp"]):
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
                 if config["mixup"] > 0:
                     lam = float(np.random.beta(config["mixup"], config["mixup"]))
-                    perm = torch.randperm(len(y), device=device)
+                    perm = torch.randperm(len(y), device=device, generator=aug_generator)
                     logits = model(normalise(lam * x + (1 - lam) * x[perm]))
                     loss = lam * criterion(logits, y) + (1 - lam) * criterion(logits, y[perm])
                 else:
@@ -551,7 +592,7 @@ def train_run(config, out_dir, data: Data, device="cuda", log=print, wandb_proje
             scheduler.step()
             if ema is not None:
                 ema.update_parameters(model)
-            running += float(loss) * len(y)
+            running += float(loss.detach()) * len(y)
             seen += len(y)
             if step % 200 == 0:
                 log(f"  epoch {epoch} step {step}/{steps_per_epoch} loss {running / seen:.4f} "
@@ -570,7 +611,8 @@ def train_run(config, out_dir, data: Data, device="cuda", log=print, wandb_proje
         log(f"  epoch {epoch}: train loss {row['train_loss']:.4f}, val loss {row['val_loss']:.4f}, "
             f"val acc {row['val_accuracy']:.4f}, val AUC {row['val_auc']:.4f} ({row['seconds'] / 60:.1f} min)")
 
-        if row["val_loss"] < best["val_loss"]:
+        best_path = os.path.join(out_dir, "best.pt")
+        if math.isfinite(row["val_loss"]) and row["val_loss"] < best["val_loss"]:
             best = dict(row)
             stale = 0
             torch.save({"arch": config["arch"], "model_state_dict": evaluated.state_dict(),
@@ -579,13 +621,27 @@ def train_run(config, out_dir, data: Data, device="cuda", log=print, wandb_proje
                                           "std": list(torch_models.IMAGENET_STD)},
                         "epoch": epoch, "config": config, "validation": best,
                         "dataset": "dolphinteam/OpenWhistle-CNN"},
-                       os.path.join(out_dir, "best.pt"))
+                       best_path)
             # the score of every validation window: error analyses and label corrections need no new pass
             np.save(os.path.join(out_dir, "best_validation_scores.npy"), scores.astype(np.float32))
         else:
+            if not math.isfinite(row["val_loss"]):
+                log(f"  warning: non-finite validation loss at epoch {epoch} ({row['val_loss']})")
             stale += 1
-        state = {"model_state_dict": model.state_dict(), "optimizer": optimizer.state_dict(),
-                 "scheduler": scheduler.state_dict(), "history": history, "best": best, "epoch": epoch}
+        py_state = random.getstate()
+        np_state = np.random.get_state()
+        state = {
+            "model_state_dict": model.state_dict(), "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(), "scaler_state_dict": scaler.state_dict(),
+            "torch_rng_state": torch.random.get_rng_state(),
+            "aug_rng_state": aug_generator.get_state().cpu(),
+            "py_rng_state": [py_state[0], list(py_state[1]), py_state[2]],
+            "np_rng_state": [np_state[0], np_state[1].tolist(), int(np_state[2]),
+                             int(np_state[3]), float(np_state[4])],
+            "history": history, "best": best, "epoch": epoch,
+        }
+        if is_cuda:
+            state["cuda_rng_state"] = torch.cuda.get_rng_state(device=device)
         if ema is not None:
             state["ema_state_dict"] = ema.state_dict()
         torch.save(state, last_path)
@@ -594,7 +650,7 @@ def train_run(config, out_dir, data: Data, device="cuda", log=print, wandb_proje
             writer.writeheader()
             writer.writerows(history)
 
-    if held_out is not None:  # out-of-fold scores of the held-out recordings, by the best epoch
+    if held_out is not None and os.path.exists(os.path.join(out_dir, "best.pt")):  # out-of-fold scores of the held-out recordings, by the best epoch
         best_model, _ = torch_models.load_checkpoint(os.path.join(out_dir, "best.pt"))
         oof = evaluate_scores(best_model.to(device), train_images, config["batch_size"], device, mean, std,
                               config["img_size"], indices=held_out)
@@ -624,54 +680,73 @@ def train_run(config, out_dir, data: Data, device="cuda", log=print, wandb_proje
 
 # --------------------------------------------------------------------------- commands
 
+def _summary_row(name, overrides, summary):
+    by_type = {f"val_acc_{k}": v for k, v in summary.get("val_accuracy_by_recording_type", {}).items()}
+    return {"run": name,
+            **{k: summary["best"].get(k) for k in ("epoch", "val_loss", "val_accuracy", "val_precision",
+                                                   "val_recall", "val_auc")},
+            **by_type, **summary.get("cost", {}), "minutes": round(summary["minutes"], 1), **overrides}
+
+
 def run_sweep(sweep_file, out_dir, data, device, only=None, wandb_project=None):
     """``data``: a Data, or a function returning the Data of a front-end (SplitCache)."""
     with open(sweep_file) as f:
         sweep = json.load(f)
     base, runs = sweep.get("base", {}), sweep["runs"]
     os.makedirs(out_dir, exist_ok=True)
+    only_set = set(only) if only else None
     results = []
     for i, run in enumerate(runs):
-        name = run.pop("name")
-        if only and name not in only:
-            continue
+        name = run["name"]
+        overrides = {k: v for k, v in run.items() if k != "name"}
         run_dir = os.path.join(out_dir, name)
-        print(f"=== [{i + 1}/{len(runs)}] {name}: {run}", flush=True)
+        if only_set and name not in only_set:
+            summary_path = os.path.join(run_dir, "summary.json")
+            if os.path.exists(summary_path):
+                with open(summary_path) as f:
+                    results.append(_summary_row(name, overrides, json.load(f)))
+            continue
+        print(f"=== [{i + 1}/{len(runs)}] {name}: {overrides}", flush=True)
         try:
-            config = {**base, **run}
+            config = {**base, **overrides}
             run_data = data(config.get("frontend", "paper")) if callable(data) else data
             summary = train_run(config, run_dir, run_data, device,
                                 log=lambda message: print(message, flush=True), wandb_project=wandb_project)
         except RuntimeError as exc:  # e.g. out of GPU memory: skip this run, keep the sweep going
             print(f"  FAILED: {exc}", flush=True)
             import torch
-            torch.cuda.empty_cache()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             continue
-        by_type = {f"val_acc_{k}": v for k, v in summary.get("val_accuracy_by_recording_type", {}).items()}
-        results.append({"run": name, **{k: summary["best"].get(k) for k in
-                                        ("epoch", "val_loss", "val_accuracy", "val_precision", "val_recall",
-                                         "val_auc")}, **by_type,
-                        **summary.get("cost", {}), "minutes": round(summary["minutes"], 1), **run})
+        results.append(_summary_row(name, overrides, summary))
+        write_ranking(results, os.path.join(out_dir, "sweep_results.csv"))
+    if results:
         write_ranking(results, os.path.join(out_dir, "sweep_results.csv"))
     return results
 
 
 def write_ranking(results, path):
-    results = sorted(results, key=lambda r: (-r["val_accuracy"], r["val_loss"]))
+    if not results:
+        return
+    results = sorted(results, key=lambda r: (-(r.get("val_accuracy") if r.get("val_accuracy") is not None else -1.0),
+                                             r.get("val_loss") if r.get("val_loss") is not None else float("inf")))
     fields = []
     for r in results:
         fields += [k for k in r if k not in fields]
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
         writer.writerows(results)
     print(f"Ranking (validation accuracy) written to {path}:")
     for r in results:
-        print(f"  {r['run']}: val acc {r['val_accuracy']:.4f}, val loss {r['val_loss']:.4f}, epoch {r['epoch']}, "
+        val_acc = r.get("val_accuracy", float("nan"))
+        val_loss = r.get("val_loss", float("nan"))
+        print(f"  {r['run']}: val acc {val_acc:.4f}, val loss {val_loss:.4f}, epoch {r.get('epoch')}, "
               f"{r.get('params', 0):,} params, {r.get('cpu_ms', 0):.1f} ms/image")
     # smallest models reaching each accuracy level (on the validation split)
     for level in (0.95, 0.96, 0.97):
-        candidates = [r for r in results if r["val_accuracy"] >= level and "params" in r]
+        candidates = [r for r in results if (r.get("val_accuracy") or 0.0) >= level and "params" in r]
         if candidates:
             r = min(candidates, key=lambda r: r["params"])
             print(f"  smallest with val acc >= {level:.0%}: {r['run']} ({r['params']:,} params, "
@@ -701,7 +776,8 @@ def test_checkpoints(paths, cache_dir, device, batch_size=64, output_csv=None):
               f"(TP {metrics['tp']}, FP {metrics['fp']}, FN {metrics['fn']}, TN {metrics['tn']})")
         rows.append({"model": path, **metrics, "accuracy_ci_low": low, "accuracy_ci_high": high})
         np.save(os.path.splitext(path)[0] + "_test_scores.npy", scores)
-    if output_csv:
+    if output_csv and rows:
+        os.makedirs(os.path.dirname(os.path.abspath(output_csv)), exist_ok=True)
         with open(output_csv, "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=list(rows[0]))
             writer.writeheader()

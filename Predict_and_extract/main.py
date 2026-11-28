@@ -30,9 +30,14 @@ import logging
 import os
 import sys
 
-from predict_and_extract_online import DEFAULT_MODEL_PATH, process_predict_extract
-from process_predictions import DEFAULT_MAX_DURATION, DEFAULT_MAX_GAP, DEFAULT_MIN_DURATION
-from utils import SPECTROGRAM_PRESETS
+try:
+    from predict_and_extract_online import DEFAULT_MODEL_PATH, process_predict_extract
+    from process_predictions import DEFAULT_MAX_DURATION, DEFAULT_MAX_GAP, DEFAULT_MIN_DURATION
+    from utils import SPECTROGRAM_PRESETS
+except ImportError:
+    from .predict_and_extract_online import DEFAULT_MODEL_PATH, process_predict_extract
+    from .process_predictions import DEFAULT_MAX_DURATION, DEFAULT_MAX_GAP, DEFAULT_MIN_DURATION
+    from .utils import SPECTROGRAM_PRESETS
 
 CONFIG_PATH = os.path.expanduser("~/.predict_extract_config.json")
 
@@ -147,11 +152,21 @@ def main(argv=None):
         parser.error(f"Model file not found at '{args.model_path}'")
     if not os.path.isdir(args.recordings):
         parser.error(f"Recordings folder not found at '{args.recordings}'")
+    if args.start_time < 0:
+        parser.error("--start_time must be non-negative")
+    if args.batch_size <= 0:
+        parser.error("--batch_size must be positive")
+    if not 0.0 <= args.threshold <= 1.0:
+        parser.error("--threshold must be between 0.0 and 1.0")
     preset = SPECTROGRAM_PRESETS[args.spectrogram]
     low = preset.cut_low_frequency if args.CLF is None else args.CLF
     high = preset.cut_high_frequency if args.CHF is None else args.CHF
+    if low < 0:
+        parser.error("--CLF must be non-negative")
     if low >= high:
         parser.error("--CLF must be lower than --CHF")
+    if args.max_gap < 0 or args.min_duration < 0:
+        parser.error("--max_gap and --min_duration must be non-negative")
     if args.max_duration < args.min_duration:
         parser.error("--max_duration must not be lower than --min_duration")
 
@@ -189,7 +204,10 @@ def main(argv=None):
     print(f"Processed {len(results) - len(failed)} file(s): {detections} positive window(s).")
 
     if args.extract:
-        from process_predictions import process_prediction_files_in_folder
+        try:
+            from process_predictions import process_prediction_files_in_folder
+        except ImportError:
+            from .process_predictions import process_prediction_files_in_folder
         process_prediction_files_in_folder(
             args.saving_folder, args.recordings, max_workers=args.max_workers or 4,
             audio_only=True, exit=args.extract_folder, max_gap=args.max_gap,

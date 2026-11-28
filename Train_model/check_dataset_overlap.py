@@ -28,6 +28,7 @@ import collections
 import io
 import os
 import re
+import shutil
 import sys
 import urllib.request
 
@@ -72,9 +73,11 @@ def metadata_overlaps(metadata, min_overlap=MIN_OVERLAP_SECONDS):
         for i in range(len(group)):
             j = i + 1
             while j < len(group) and onset[j] < offset[i] - min_overlap:
-                pairs.append({"file_a": names[i], "file_b": names[j], "split_a": splits[i], "split_b": splits[j],
-                              "recording": recording,
-                              "overlap_seconds": round(float(min(offset[i], offset[j]) - onset[j]), 4)})
+                overlap_s = min(offset[i], offset[j]) - max(onset[i], onset[j])
+                if overlap_s >= min_overlap:
+                    pairs.append({"file_a": names[i], "file_b": names[j], "split_a": splits[i], "split_b": splits[j],
+                                  "recording": recording,
+                                  "overlap_seconds": round(float(overlap_s), 4)})
                 j += 1
     return pairs
 
@@ -177,6 +180,9 @@ def fingerprint_dataset(paths_by_split):
                     all_ids.append(np.full(len(hashes), len(clips), dtype=np.int32))
                     clips.append({"split": split, "file_name": file_name, "samples": len(x), "fs": fs})
             print(f"  fingerprinted {os.path.basename(path)} ({len(clips)} windows so far)", flush=True)
+    if not all_hashes:
+        return (np.array([], dtype=np.uint64), np.array([], dtype=np.int32),
+                np.array([], dtype=np.int32), [])
     return np.concatenate(all_hashes), np.concatenate(all_ids), np.concatenate(all_positions), clips
 
 
@@ -209,7 +215,10 @@ def main(argv=None):
     os.makedirs(args.cache_dir, exist_ok=True)
     metadata_path = os.path.join(args.cache_dir, "openwhistle_simple_metadata.csv")
     if not os.path.exists(metadata_path):
-        urllib.request.urlretrieve(METADATA_URL, metadata_path)
+        part_path = metadata_path + ".part"
+        with urllib.request.urlopen(METADATA_URL, timeout=120) as resp, open(part_path, "wb") as out:
+            shutil.copyfileobj(resp, out)
+        os.replace(part_path, metadata_path)
     metadata = pd.read_csv(metadata_path)
     print(f"{len(metadata)} windows in the metadata: {metadata['split'].value_counts().to_dict()}")
 
@@ -244,6 +253,7 @@ def main(argv=None):
               f"0.05 s announced by the metadata are found in the audio")
         print(f"overlaps found in the audio but absent from the metadata: {len(found - set(known))}")
         if args.output_csv:
+            os.makedirs(os.path.dirname(os.path.abspath(args.output_csv)), exist_ok=True)
             pd.DataFrame(from_audio).to_csv(args.output_csv, index=False)
             print(f"pairs written to {args.output_csv}")
 

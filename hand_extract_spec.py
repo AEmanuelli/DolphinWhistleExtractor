@@ -79,8 +79,8 @@ from matplotlib import colormaps
 import numpy as np
 import matplotlib as mpl
 import matplotlib.pyplot as plt
-# print the gray colormaps
-list = [cmap for cmap in colormaps() if  cmap.lower()=="gray"]
+
+gray_cmaps = [cmap for cmap in colormaps() if cmap.lower() == "gray"]
 
 cmaps = {}
 
@@ -110,8 +110,7 @@ def plot_color_gradients(category, cmap_list):
     cmaps[category] = cmap_list
 
 
-plot_color_gradients('Perceptually Uniform Sequential', list)
-# plt.show()
-plt.savefig("gray_colormaps.png")
-print("gray colormaps saved")
-# print(cmaps
+if __name__ == "__main__":
+    plot_color_gradients('Perceptually Uniform Sequential', gray_cmaps)
+    plt.savefig("gray_colormaps.png")
+    print("gray colormaps saved")

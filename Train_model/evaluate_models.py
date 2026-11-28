@@ -35,6 +35,7 @@ import dataclasses
 import glob
 import io
 import os
+import shutil
 import sys
 import urllib.request
 
@@ -61,8 +62,10 @@ def download_split(split, cache_dir):
         path = os.path.join(cache_dir, name)
         if not os.path.exists(path):
             print(f"Downloading {name} ...")
-            urllib.request.urlretrieve(f"{DATASET_URL}/{name}", path + ".part")
-            os.replace(path + ".part", path)
+            part_path = path + ".part"
+            with urllib.request.urlopen(f"{DATASET_URL}/{name}", timeout=120) as resp, open(part_path, "wb") as out:
+                shutil.copyfileobj(resp, out)
+            os.replace(part_path, path)
         paths.append(path)
     return paths
 
@@ -132,7 +135,7 @@ def predict(detector, images, scale="raw", batch_size=64):
             batch = np.array([cv2.resize(image, (width, height)) for image in batch])
         batch = np.repeat(batch[..., np.newaxis], 3, axis=3).astype(np.float32)
         scores.append(positive_scores(detector.predict(SCALES[scale](batch)), 0.5)[1])
-    return np.concatenate(scores)
+    return np.concatenate(scores) if scores else np.empty(0, dtype=np.float32)
 
 
 def compute_metrics(labels, scores, threshold=0.5):
@@ -205,18 +208,21 @@ def main(argv=None):
 
     rows = []
     for model_path in model_paths:
-        scores = predict(load_detector(model_path), images, args.scale)
+        detector = load_detector(model_path)
+        effective_scale = "raw" if getattr(detector, "handles_normalization", False) else args.scale
+        scores = predict(detector, images, effective_scale)
         metrics = compute_metrics(labels, scores, args.threshold)
         low, high = accuracy_interval(labels, scores, recordings, args.threshold)
         name = os.path.splitext(os.path.basename(model_path))[0]
         print(f"{name}: accuracy {metrics['accuracy']:.4f} (95% CI {low:.4f}-{high:.4f}), "
               f"precision {metrics['precision']:.4f}, recall {metrics['recall']:.4f}, "
               f"specificity {metrics['specificity']:.4f}, F1 {metrics['f1']:.4f}, ROC AUC {metrics['roc_auc']:.4f}")
-        rows.append({"model": name, "split": args.split, "source": args.source, "scale": args.scale,
+        rows.append({"model": name, "split": args.split, "source": args.source, "scale": effective_scale,
                      "spectrogram": args.spectrogram if args.source == "pipeline" else "dataset",
                      "threshold": args.threshold, **metrics, "accuracy_ci_low": low, "accuracy_ci_high": high})
 
-    if args.output_csv:
+    if args.output_csv and rows:
+        os.makedirs(os.path.dirname(os.path.abspath(args.output_csv)), exist_ok=True)
         with open(args.output_csv, "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=list(rows[0]))
             writer.writeheader()

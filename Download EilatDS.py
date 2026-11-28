@@ -12,9 +12,19 @@ import argparse
 import io
 import os
 import re
+import shutil
+import urllib.parse
 import zipfile
 
 BASE_URL = "https://csms-acoustic.haifa.ac.il/index.php/s/2UmUoK80Izt0Roe/download?path=%2FData"
+
+
+def _safe_basename(name):
+    """Extract a safe file basename from a ZIP member or file list entry."""
+    clean = name.replace("\\", "/").split("/")[-1].split("?", 1)[0].split("#", 1)[0].strip()
+    if not clean or clean in (".", ".."):
+        raise ValueError(f"Unsafe or empty file name: {name!r}")
+    return clean
 
 
 def extract_filenames_from_file(filepath):
@@ -30,15 +40,21 @@ def save_response(content, batch_files, saving_folder):
             for member in archive.infolist():
                 if member.is_dir():
                     continue
-                target = os.path.join(saving_folder, os.path.basename(member.filename))
-                with archive.open(member) as source, open(target, 'wb') as destination:
-                    destination.write(source.read())
-                print(f"Saved {os.path.basename(target)}")
+                basename = _safe_basename(member.filename)
+                target = os.path.join(saving_folder, basename)
+                tmp_target = target + ".part"
+                with archive.open(member) as source, open(tmp_target, 'wb') as destination:
+                    shutil.copyfileobj(source, destination)
+                os.replace(tmp_target, target)
+                print(f"Saved {basename}")
     elif len(batch_files) == 1:
-        target = os.path.join(saving_folder, os.path.basename(batch_files[0]))
-        with open(target, 'wb') as f:
+        basename = _safe_basename(batch_files[0])
+        target = os.path.join(saving_folder, basename)
+        tmp_target = target + ".part"
+        with open(tmp_target, 'wb') as f:
             f.write(content)
-        print(f"Saved {os.path.basename(target)}")
+        os.replace(tmp_target, target)
+        print(f"Saved {basename}")
     else:
         raise ValueError("Unexpected answer from the server (not a ZIP archive) for a multi-file request")
 
@@ -46,17 +62,21 @@ def save_response(content, batch_files, saving_folder):
 def download(file_list, saving_folder="EilatDS", batch_size=6):
     import requests
 
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
     os.makedirs(saving_folder, exist_ok=True)
-    for i in range(0, len(file_list), batch_size):
-        batch_number = i // batch_size + 1
-        # Only request the files that are still missing
-        batch_files = [f for f in file_list[i:i + batch_size]
-                       if not os.path.exists(os.path.join(saving_folder, os.path.basename(f)))]
-        if not batch_files:
-            print(f"Skipping batch {batch_number} (all files already downloaded)")
-            continue
+    missing = [
+        f for f in file_list
+        if not os.path.exists(os.path.join(saving_folder, _safe_basename(f)))
+    ]
+    if not missing:
+        print("All files are already downloaded.")
+        return
 
-        url = BASE_URL + "".join(f"&files[]={name}" for name in batch_files)
+    for i in range(0, len(missing), batch_size):
+        batch_number = i // batch_size + 1
+        batch_files = missing[i:i + batch_size]
+        url = BASE_URL + "".join(f"&files[]={urllib.parse.quote(name, safe='')}" for name in batch_files)
         print(f"Downloading batch {batch_number} with {len(batch_files)} files")
         response = requests.get(url, timeout=600)
         response.raise_for_status()

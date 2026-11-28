@@ -74,3 +74,31 @@ def test_pipeline_image_is_the_benchmark_image():
     with open(os.path.join(folder, "whistle.wav"), "rb") as f:
         legacy = ev.pipeline_image(f.read(), utils.LEGACY_SPECTROGRAM)  # the whole clip is one window
     assert legacy.shape == (875, 1167, 3)
+
+
+def test_evaluate_models_cli_creates_output_parent_and_logs_effective_scale(tmp_path, monkeypatch):
+    import csv
+    import predict_and_extract_online as pipeline
+
+    class FakeDetector:
+        image_size = (224, 224)
+        handles_normalization = True
+
+        def predict(self, batch):
+            return np.full((len(batch), 2), 0.5, dtype=np.float32)
+
+    images = np.zeros((4, 224, 224), dtype=np.uint8)
+    labels = np.array([0, 1, 0, 1], dtype=np.int64)
+    recordings = np.array(["r1", "r1", "r2", "r2"])
+    monkeypatch.setattr(ev, "download_split", lambda *args, **kwargs: ["dummy.parquet"])
+    monkeypatch.setattr(ev, "load_examples", lambda *args, **kwargs: (images, labels, recordings))
+    monkeypatch.setattr(pipeline, "load_detector", lambda path: FakeDetector())
+    monkeypatch.setattr(ev, "accuracy_interval", lambda *args, **kwargs: (0.25, 0.75))
+
+    model_file = tmp_path / "m.pt"
+    model_file.write_bytes(b"")
+    out_csv = tmp_path / "nested" / "sub" / "eval.csv"
+    rows_out = ev.main(["--models", str(model_file), "--scale", "div255", "--output_csv", str(out_csv)])
+    assert len(rows_out) == 1 and out_csv.exists()
+    rows = list(csv.DictReader(open(out_csv)))
+    assert len(rows) == 1 and rows[0]["scale"] == "raw"

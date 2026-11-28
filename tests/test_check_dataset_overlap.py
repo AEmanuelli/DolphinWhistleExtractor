@@ -69,3 +69,22 @@ def test_silence_and_short_clips_are_not_matched():
     a[1000:3000] = 0
     b[5000:7000] = 0
     assert chk.find_shared_audio(*fingerprint_all([a, b])) == {}
+
+
+def test_metadata_overlaps_ignores_zero_length_and_fingerprint_handles_empty(tmp_path):
+    metadata = pd.DataFrame([
+        ("train", "a.wav", "rec1", 0.4, 0.4),  # zero-length window at boundary
+        ("test", "b.wav", "rec1", 0.0, 0.4),
+    ], columns=["split", "file_name", "recording", "onset", "offset"])
+    assert chk.metadata_overlaps(metadata) == []
+
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    empty_table = pa.table({
+        "audio": pa.array([], type=pa.struct([("bytes", pa.binary())])),
+        "file_name": pa.array([], type=pa.string()),
+    })
+    p = tmp_path / "test-00000-of-00001.parquet"
+    pq.write_table(empty_table, p)
+    h, ids, pos, clips = chk.fingerprint_dataset({"test": [str(p)]})
+    assert len(h) == len(ids) == len(pos) == len(clips) == 0

@@ -96,45 +96,29 @@ def rename_subfolders(parent_folder):
 # Liste pour stocker les noms des dossiers de niveau 1 ne contenant pas de sous-dossier nommé "positive"
 
 
-# parent_folder = "/media/DOLPHIN_ALEXIS1/Analyses_alexis/2023_analysed/"
-parent_folder = "/media/DOLPHIN/Analyses_alexis/2023_analysed/"
+def find_unanalysed_folders(parent_folder):
+    folders_without_positive_subfolder = []
+    for directory in os.listdir(parent_folder):
+        subfolder_path = os.path.join(parent_folder, directory)
+        if os.path.isdir(subfolder_path):
+            if all(subdir not in os.listdir(subfolder_path) for subdir in ["extraits", "pas_d_extraits"]):
+                folders_without_positive_subfolder.append(subfolder_path)
+    return folders_without_positive_subfolder
 
-
-folders_without_positive_subfolder = []
-i=0
-for directory in os.listdir(parent_folder):
-    subfolder_path = os.path.join(parent_folder, directory)
-    if os.path.isdir(subfolder_path):  # Vérifie si c'est un dossier
-        
-        if all(subdir not in os.listdir(subfolder_path) for subdir in ["extraits", "pas_d_extraits"]):
-            folders_without_positive_subfolder.append(subfolder_path)
-        # if directory+".wav" in os.listdir(subfolder_path) : 
-        #     import shutil
-        #     mab = os.path.join(subfolder_path,directory+".wav" )
-        #     print(mab)
-        #     shutil.rmtree(mab)
-            ####
-
-
-print("fichiers dont le csv n'a pas été analysé", len(folders_without_positive_subfolder))
-for i, folder in enumerate(folders_without_positive_subfolder):
-    print(folder)
-    # shutil.rmtree(folder)
-    if i>10:
-        break
-
-
-
-import os
-from moviepy.editor import VideoFileClip
 
 def is_corrupted_mp4(file_path):
+    from moviepy.editor import VideoFileClip
+
+    clip = None
     try:
         clip = VideoFileClip(file_path)
         return False
-    except Exception as e:
-        # print(f"Erreur lors de la lecture de {file_path}: {e}")
+    except Exception:
         return True
+    finally:
+        if clip is not None:
+            clip.close()
+
 
 def find_corrupted_mp4_files(folder_path, output_file):
     with open(output_file, 'a') as f:
@@ -149,16 +133,14 @@ def find_corrupted_mp4_files(folder_path, output_file):
                             if is_corrupted_mp4(video_path):
                                 f.write(video_path + '\n')
 
-import os
 
-parent_folder = "/media/DOLPHIN/Analyses_alexis/2023_analysed/"
-num_folders_with_extracts_subfolder = 0
-
-for directory in os.listdir(parent_folder):
-    subfolder_path = os.path.join(parent_folder, directory)
-    if os.path.isdir(subfolder_path):  # Vérifie si c'est un dossier
-        if "extraits" in os.listdir(subfolder_path):
-            num_folders_with_extracts_subfolder += 1
+def count_folders_with_extracts(parent_folder):
+    count = 0
+    for directory in os.listdir(parent_folder):
+        subfolder_path = os.path.join(parent_folder, directory)
+        if os.path.isdir(subfolder_path) and "extraits" in os.listdir(subfolder_path):
+            count += 1
+    return count
 
 # print("Nombre de dossiers contenant un sous-dossier 'extraits' :", num_folders_with_extracts_subfolder)
 
@@ -247,25 +229,9 @@ def copy_and_delete_files(source_file, destination_folder):
 
     return files_deleted
 
-# Chemin du fichier source contenant la liste des fichiers à copier/supprimer
-# source_file_path = output_file
 
-# # Chemin du dossier de destination sur le bureau
-# destination_folder_path = "/users/zfne/emanuell/Desktop/corr"
-
-# # Copier les fichiers vers le dossier de destination et supprimer les originaux
-# deleted_count = copy_and_delete_files(source_file_path, destination_folder_path)
-
-# print(f"Nombre de fichiers supprimés : {deleted_count}")
-
-
-
-import os
-
-
-
-def get_videos_extracts_list(parent_folder = "/media/DOLPHIN/Analyses_alexis/2023_analysed/"):
-    all_video_files = [] 
+def get_videos_extracts_list(parent_folder="/media/DOLPHIN/Analyses_alexis/2023_analysed/"):
+    all_video_files = []
 
     for directory in tqdm(os.listdir(parent_folder)):
         subfolder_path = os.path.join(parent_folder, directory)
@@ -276,43 +242,44 @@ def get_videos_extracts_list(parent_folder = "/media/DOLPHIN/Analyses_alexis/202
                     file_path = os.path.join(folder_path, file)
                     if os.path.isfile(file_path):
                         all_video_files.append(file_path)
-    return all_video_files 
+    return all_video_files
 
-video_files = get_videos_extracts_list()
-
-for file in video_files:
-    print(file)
-import os
-import shutil
 
 def move_folders_with_2024(src_directory, dst_directory):
     # Vérifie si le répertoire source existe
     if not os.path.exists(src_directory):
         print(f"Le répertoire source {src_directory} n'existe pas.")
         return
-    
+
     # Vérifie si le répertoire destination existe, sinon le crée
     if not os.path.exists(dst_directory):
         os.makedirs(dst_directory)
         print(f"Le répertoire destination {dst_directory} a été créé.")
-    
+
     # Parcourt tous les éléments du répertoire source
     for folder_name in os.listdir(src_directory):
         # Vérifie si l'élément est un dossier et s'il contient "2024"
         if os.path.isdir(os.path.join(src_directory, folder_name)) and "2024" in folder_name:
-            # Chemin complet du dossier source
             src_folder_path = os.path.join(src_directory, folder_name)
-            # Chemin complet du dossier de destination
             dst_folder_path = os.path.join(dst_directory, folder_name)
-            
-            # Déplace le dossier
             shutil.move(src_folder_path, dst_folder_path)
             print(f"Dossier déplacé: {folder_name}")
 
-# Chemin du répertoire source
-source_directory = '/media/DOLPHIN/Analyses_alexis/2023_analysed'
-# Chemin du répertoire de destination
-destination_directory = '/media/DOLPHIN/Analyses_alexis/2024_analysed'
 
-# Appelle la fonction pour déplacer les dossiers
-move_folders_with_2024(source_directory, destination_directory)
+if __name__ == "__main__":
+    parent_folder = "/media/DOLPHIN/Analyses_alexis/2023_analysed/"
+    unanalysed = find_unanalysed_folders(parent_folder)
+    print("fichiers dont le csv n'a pas été analysé", len(unanalysed))
+    for i, folder in enumerate(unanalysed):
+        print(folder)
+        if i > 10:
+            break
+    print("Nombre de dossiers contenant un sous-dossier 'extraits' :", count_folders_with_extracts(parent_folder))
+
+    for file in get_videos_extracts_list(parent_folder):
+        print(file)
+
+    move_folders_with_2024(
+        "/media/DOLPHIN/Analyses_alexis/2023_analysed",
+        "/media/DOLPHIN/Analyses_alexis/2024_analysed",
+    )

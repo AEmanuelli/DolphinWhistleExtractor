@@ -37,9 +37,8 @@ def create_archives(src_directory, dest_directory, batch_size):
                 archive.write(file_path, arcname=os.path.relpath(file_path, src_directory))
 
 # Définir les répertoires source et destination
-source_directory = '/Users/apple/Desktop/2018'
-destination_directory = '/Users/apple/Desktop/Aquarium sotto 2017'
-batch_size_bytes = 80 * 1024 * 1024 * 1024  # 80 Go en octets
-
-# Créer les archives par batch de 80 Go
-create_archives(source_directory, destination_directory, batch_size_bytes)
+if __name__ == "__main__":
+    source_directory = '/Users/apple/Desktop/2018'
+    destination_directory = '/Users/apple/Desktop/Aquarium sotto 2017'
+    batch_size_bytes = 80 * 1024 * 1024 * 1024  # 80 Go en octets
+    create_archives(source_directory, destination_directory, batch_size_bytes)

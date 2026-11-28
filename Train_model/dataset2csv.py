@@ -45,106 +45,39 @@ def main():
 
 
 
-# CREATION DU CSV LABELS
-
-
-
-import os
-import pandas as pd
 import glob
-
-# Chemins des répertoires contenant les images positives et négatives
-positive_dir = "/media/DOLPHIN/Analyses_alexis/dataset/_last/positives"
-negative_dir = "/media/DOLPHIN/Analyses_alexis/dataset/_last/negatives"
-# Listes pour stocker les chemins des fichiers et les étiquettes
-file_paths = []
-labels = []
-
-# Parcours des fichiers d'images positives
-for file_path in glob.glob(os.path.join(positive_dir, '*.jpg')):
-    file_paths.append(os.path.basename(file_path))
-    labels.append(1)  # Étiquette pour les images positives
-
-# Parcours des fichiers d'images négatives
-for file_path in glob.glob(os.path.join(negative_dir, '*.jpg')):
-    file_paths.append(os.path.basename(file_path))
-    labels.append(0)  # Étiquette pour les images négatives
-
-# Création du DataFrame
-data = {'file_names': file_paths, 'labels': labels}
-df = pd.DataFrame(data)
-
-# Enregistrement du DataFrame en tant que fichier CSV
-# df.to_csv('/home/alexis/Desktop/labels.csv', index=False)
-
-# print("Le fichier CSV a été généré avec succès !")
-
-
-# import os
-# import pandas as pd
-# import glob
-# from sklearn.model_selection import train_test_split
-# import shutil 
-
-# # Chemins des répertoires contenant les images positives et négatives
-# positive_dir = "/media/DOLPHIN/Analyses_alexis/dataset/_last/positives"
-# negative_dir = "/media/DOLPHIN/Analyses_alexis/dataset/_last/negatives"
-# # Listes pour stocker les chemins des fichiers et les étiquettes
-# file_paths = []
-# labels = []
-
-# # Parcours des fichiers d'images positives
-# for file_path in glob.glob(os.path.join(positive_dir, '*.jpg')):
-#     file_paths.append(os.path.basename(file_path))
-#     labels.append(1)  # Étiquette pour les images positives
-
-# # Parcours des fichiers d'images négatives
-# for file_path in glob.glob(os.path.join(negative_dir, '*.jpg')):
-#     file_paths.append(os.path.basename(file_path))
-#     labels.append(0)  # Étiquette pour les images négatives
-
-# # Création du DataFrame
-# data = {'file_names': file_paths, 'labels': labels}
-# df = pd.DataFrame(data)
-
-# # Répartition des données en ensembles d'entraînement et de test
-# train_df, test_df = train_test_split(df, test_size=0.2, stratify=df['labels'])
-
-# # Création des dossiers train et test s'ils n'existent pas déjà
-# train_dir = "/media/DOLPHIN/Analyses_alexis/dataset4kag/train"
-# test_dir = "/media/DOLPHIN/Analyses_alexis/dataset4kag/test"
-# os.makedirs(train_dir, exist_ok=True)
-# os.makedirs(test_dir, exist_ok=True)
-
-# # Copie des images dans les dossiers train et test
-# for _, row in train_df.iterrows():
-#     src = os.path.join(positive_dir if row['labels'] == 1 else negative_dir, row['file_names'])
-#     dst = os.path.join(train_dir, row['file_names'])
-#     shutil.copy(src, dst)
-
-# for _, row in test_df.iterrows():
-#     src = os.path.join(positive_dir if row['labels'] == 1 else negative_dir, row['file_names'])
-#     dst = os.path.join(test_dir, row['file_names'])
-#     shutil.copy(src, dst)
-
-# print("Les données ont été réparties avec succès entre les dossiers train et test !")
-
-
 import shutil
 import zipfile
+import pandas as pd
 
-# Chemin du dossier à archiver
-folder_to_archive = "/media/DOLPHIN/Analyses_alexis/dataset4kag/"
 
-# Nom de l'archive
-archive_name = "/media/DOLPHIN/Analyses_alexis/dataset4kag.zip"
+def build_labels_csv(positive_dir, negative_dir, out_csv=None):
+    file_paths = []
+    labels = []
 
-# Création de l'archive
-with zipfile.ZipFile(archive_name, 'w', zipfile.ZIP_DEFLATED) as zipf:
-    for root, dirs, files in os.walk(folder_to_archive):
-        for file in files:
-            file_path = os.path.join(root, file)
-            zipf.write(file_path, os.path.relpath(file_path, folder_to_archive))
+    for file_path in glob.glob(os.path.join(positive_dir, '*.jpg')):
+        file_paths.append(os.path.basename(file_path))
+        labels.append(1)
 
-print("L'archive a été créée avec succès :", archive_name)
+    for file_path in glob.glob(os.path.join(negative_dir, '*.jpg')):
+        file_paths.append(os.path.basename(file_path))
+        labels.append(0)
+
+    df = pd.DataFrame({'file_names': file_paths, 'labels': labels})
+    if out_csv:
+        df.to_csv(out_csv, index=False)
+    return df
+
+
+def archive_dataset(folder_to_archive, archive_name):
+    with zipfile.ZipFile(archive_name, 'w', zipfile.ZIP_DEFLATED) as zipf:
+        for root, dirs, files in os.walk(folder_to_archive):
+            for file in files:
+                file_path = os.path.join(root, file)
+                zipf.write(file_path, os.path.relpath(file_path, folder_to_archive))
+    print("L'archive a été créée avec succès :", archive_name)
+
+
+if __name__ == "__main__":
+    main()
 

@@ -321,12 +321,15 @@ def model_cost(model: nn.Module, size: int = 224, threads: int = 1, repeats: int
             model(x)
             for hook in hooks:
                 hook.remove()
+            hooks.clear()
             times = []
             for _ in range(repeats):
                 started = time.perf_counter()
                 model(x)
                 times.append(time.perf_counter() - started)
     finally:
+        for hook in hooks:
+            hook.remove()
         torch.set_num_threads(previous_threads)
     return {"params": sum(p.numel() for p in model.parameters()), "macs": int(sum(macs)),
             "cpu_ms": 1000 * statistics.median(times)}

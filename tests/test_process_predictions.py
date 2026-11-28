@@ -72,3 +72,66 @@ def test_missing_recording_leaves_a_note(tmp_path):
     folder = write_predictions(root, "gone", detections(15))
     pp.process_prediction_files_in_folder(str(root), str(tmp_path), audio_only=True)
     assert (folder / "pas_d_extraits" / "No_Audio_found.txt").exists()
+
+
+def test_extraction_supports_flac_and_disambiguated_folders(tmp_path):
+    recordings = tmp_path / "rec"
+    recordings.mkdir()
+    sig = make_signal(duration=3.0)
+    sf.write(str(recordings / "clip.flac"), sig, SAMPLE_RATE)
+
+    root = tmp_path / "analysed"
+    sub = root / "clip.flac"
+    sub.mkdir(parents=True)
+    utils.save_csv(["clip.flac"] * 6, [r[0] for r in detections(6)], [r[1] for r in detections(6)],
+                   [0.9] * 6, str(sub / "clip.wav_predictions.csv"))
+
+    pp.process_prediction_files_in_folder(str(root), str(recordings), max_workers=1, audio_only=True)
+    clips = list((root / "extracted_audio").rglob("*.wav"))
+    assert len(clips) == 1 and clips[0].name == "extrait_0.0_2.4.wav"
+
+
+def test_video_audio_mux_clamps_and_closes(monkeypatch, tmp_path, capsys):
+    import sys
+    import types
+
+    events = []
+
+    class FakeClip:
+        def __init__(self, path, duration=2.0):
+            self.path = path
+            self.duration = duration
+            self.fps = 25
+            self.closed = False
+
+        def subclip(self, a, b):
+            events.append(("subclip", self.path, a, b))
+            return self
+
+        def set_audio(self, audio):
+            return self
+
+        def write_videofile(self, out_path, **kwargs):
+            events.append(("write", out_path))
+            open(out_path, "wb").close()
+
+        def close(self):
+            self.closed = True
+            events.append(("close", self.path))
+
+    fake_editor = types.ModuleType("moviepy.editor")
+    fake_editor.VideoFileClip = lambda p: FakeClip(p, duration=2.0)
+    fake_editor.AudioFileClip = lambda p: FakeClip(p, duration=2.0)
+    fake_moviepy = types.ModuleType("moviepy")
+    fake_moviepy.editor = fake_editor
+    monkeypatch.setitem(sys.modules, "moviepy", fake_moviepy)
+    monkeypatch.setitem(sys.modules, "moviepy.editor", fake_editor)
+
+    import vidéoaudio as va
+
+    va.vidéoetaudio([(-0.5, 5.0)], "v.mp4", "a.wav", str(tmp_path))
+    # Running again when clip already exists should NOT print debug text
+    va.vidéoetaudio([(-0.5, 5.0)], "v.mp4", "a.wav", str(tmp_path))
+    assert capsys.readouterr().out.strip() == ""
+    assert ("subclip", "v.mp4", 0.0, 2.0) in events
+    assert ("close", "v.mp4") in events and ("close", "a.wav") in events

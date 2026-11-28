@@ -22,7 +22,7 @@ comes with its 224×224 spectrogram, which is exactly the image the detection pi
 settings (`--spectrogram paper`). A model trained on these images can therefore be used as is by `main.py`.
 
 ```bash
-pip install torch torchvision pyarrow pillow scikit-learn
+pip install torch torchvision "pyarrow<20" pillow scikit-learn
 python Train_model/train_openwhistle.py prepare
 ```
 

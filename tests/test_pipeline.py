@@ -195,3 +195,49 @@ def test_detector_trained_on_an_audio_frontend_sees_its_images(wav_file, tmp_pat
     fs, x = utils.prepare_audio(*reversed(utils.load_audio(str(wav_file))))
     expected = cv2.resize(frontends.window_images("whiten", x[None, 38400:76800], fs)[0], FakeDetector.image_size)
     assert np.array_equal(batch[1], np.repeat(expected[..., None], 3, axis=2).astype(np.float32))
+
+
+def test_legacy_preset_records_window_duration_in_csv(wav_file, tmp_path, fake_model):
+    out = tmp_path / "out_legacy"
+    run(wav_file, out, batch_size=50, spectrogram="legacy", cut_high_freq=25)
+    df = pd.read_csv(out / wav_file.stem / f"{wav_file.stem}.wav_predictions.csv")
+    assert df["initial_point"].tolist()[:2] == [0.0, 0.8]
+    assert df["finish_point"].tolist()[:2] == [0.8, 1.6]
+
+
+def test_stem_collisions_across_extensions_do_not_overwrite(tmp_path, fake_model):
+    sf = pytest.importorskip("soundfile")
+    rec = tmp_path / "rec"
+    rec.mkdir()
+    sig = make_signal(duration=1.2)
+    wavfile.write(str(rec / "same.wav"), SAMPLE_RATE, sig)
+    sf.write(str(rec / "same.flac"), sig, SAMPLE_RATE)
+
+    out = tmp_path / "out"
+    results = pipeline.process_predict_extract(str(rec), str(out), end_time=None, max_workers=1, model_path="unused")
+    assert set(results) == {"same.wav", "same.flac"}
+    csvs = list(out.rglob("*_predictions.csv"))
+    assert len(csvs) == 2
+    # Running again skips both cleanly without reporting failures
+    assert pipeline.process_predict_extract(str(rec), str(out), end_time=None, max_workers=1, model_path="unused") == {}
+
+
+def test_cli_validation_rejects_bad_arguments(wav_file, tmp_path, monkeypatch):
+    import main
+
+    monkeypatch.setattr(main, "CONFIG_PATH", str(tmp_path / "config.json"))
+    model = tmp_path / "m.keras"
+    model.write_bytes(b"")
+    base = ["--recordings", str(wav_file.parent), "--saving_folder", str(tmp_path / "out"), "--model_path", str(model)]
+    for bad_args in (
+        ["--threshold", "1.5"],
+        ["--start_time", "-1"],
+        ["--batch_size", "0"],
+        ["--CLF", "-2"],
+        ["--CLF", "25", "--CHF", "20"],
+        ["--max_gap", "-0.5"],
+        ["--min_duration", "5", "--max_duration", "2"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            main.main(base + bad_args)
+        assert exc.value.code == 2

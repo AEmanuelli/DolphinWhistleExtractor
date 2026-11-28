@@ -290,23 +290,23 @@ def trouver_fichier_video(fichier_csv, dossier_videos="/media/DOLPHIN/2023/"):
         str: The path of the video file that corresponds to the given CSV file.
             Returns None if no corresponding video file is found.
     """
-    # Extraire la date et l'heure du nom de fichier CSV
-    elements_nom_csv = fichier_csv.split("_")
-    date_heure_csv = elements_nom_csv[1] + "_" + elements_nom_csv[2] + "_" + elements_nom_csv[3] + "_" + elements_nom_csv[4]  # Format: "Aug_2023_0845"
+    if not os.path.isdir(dossier_videos):
+        return None
+    elements_nom_csv = os.path.basename(fichier_csv).split("_")
+    if len(elements_nom_csv) < 5:
+        return None
+    date_heure_csv = "_".join(elements_nom_csv[1:5])  # Format: "Aug_2023_0845"
 
     # Parcourir tous les fichiers vidéo dans le dossier
-    for fichier_video in os.listdir(dossier_videos):
-        if fichier_video.endswith(".mp4"):
-            try:
-                # Extraire la date et l'heure du nom de fichier vidéo
-                elements_nom_video = fichier_video.split("_")
-                date_heure_video = elements_nom_video[1] + "_" + elements_nom_video[2] + "_" + elements_nom_video[3] + "_" + elements_nom_video[4]  # Format: "Aug_2023_1645"
-            except IndexError:
-                # print(f"{fichier_video} n'a pas le bon format.")
+    for fichier_video in sorted(os.listdir(dossier_videos)):
+        video_path = os.path.join(dossier_videos, fichier_video)
+        if fichier_video.endswith(".mp4") and os.path.isfile(video_path):
+            elements_nom_video = fichier_video.split("_")
+            if len(elements_nom_video) < 5:
                 continue
-            # Comparer les dates et heures pour trouver une correspondance
+            date_heure_video = "_".join(elements_nom_video[1:5])  # Format: "Aug_2023_1645"
             if date_heure_csv == date_heure_video:
-                return os.path.join(dossier_videos, fichier_video)
+                return video_path
 
     print(f"Aucun fichier vidéo correspondant trouvé pour le fichier CSV {fichier_csv}")
     return None
@@ -404,7 +404,7 @@ def wav_to_spec(recording_path, stride_ms = 5.0, window_ms = 10.0, max_freq = np
     except IndexError:
         pass
     
-    specgram, freqs, times = spectrogram_f(samples, sample_rate, stride_ms=5.0, window_ms=10.0, 
+    specgram, freqs, times = spectrogram_f(samples, sample_rate, stride_ms=stride_ms, window_ms=window_ms,
                                          max_freq=max_freq, min_freq=min_freq)
     
     if cut is not None:
@@ -457,8 +457,8 @@ def wav_to_spec_librosa(recording_path, stride_ms=5.0, window_ms=10.0, max_freq=
                                               fmax=max_freq, fmin=min_freq)
     specgram_db = librosa.power_to_db(specgram, ref=np.max)
     
-    # Compute time axis
-    times = np.arange(specgram.shape[1]) * (window_ms - stride_ms) / 1000.0
+    # Compute time axis (hop between frames is stride_ms, in seconds)
+    times = np.arange(specgram.shape[1]) * (stride_ms / 1000.0)
     
     # Compute frequency axis
     freqs = librosa.core.mel_frequencies(n_mels=specgram.shape[0], fmin=min_freq, fmax=max_freq)
@@ -466,8 +466,8 @@ def wav_to_spec_librosa(recording_path, stride_ms=5.0, window_ms=10.0, max_freq=
     # Apply cut if specified
     if cut is not None:
         s_start, s_end = cut
-        start_frame = int(s_start * sample_rate / (window_ms - stride_ms))
-        end_frame = int(s_end * sample_rate / (window_ms - stride_ms))
+        start_frame = max(0, int(s_start * 1000.0 / stride_ms))
+        end_frame = int(s_end * 1000.0 / stride_ms)
         specgram_db = specgram_db[:, start_frame:end_frame]
         times = times[start_frame:end_frame]
     
@@ -656,8 +656,8 @@ def load_audio(file_path):
     Load a recording as a mono signal.
 
     WAV files are read with scipy (native integer samples), FLAC files with
-    librosa (float samples). Multi-channel recordings are reduced to their
-    first channel.
+    soundfile (falling back to librosa). Multi-channel recordings are reduced
+    to their first channel.
 
     Returns:
         (fs, x): sampling rate in Hz and 1-D numpy array of samples.
@@ -667,10 +667,20 @@ def load_audio(file_path):
 
     if os.path.splitext(file_path)[1].lower() == '.flac':
         try:
-            import librosa
-        except ImportError as exc:
-            raise ImportError("Please install librosa to process FLAC files.") from exc
-        x, fs = librosa.load(file_path, sr=None)  # sr=None preserves original sample rate
+            import soundfile as sf
+        except ImportError:
+            try:
+                import librosa
+            except ImportError as exc:
+                raise ImportError("Please install soundfile or librosa to process FLAC files.") from exc
+            x, fs = librosa.load(file_path, sr=None, mono=False)
+            if x.ndim > 1:
+                x = x[0]
+            return int(fs), np.asarray(x, dtype=np.float32)
+        x, fs = sf.read(file_path, dtype='float32', always_2d=False)
+        if x.ndim > 1:
+            x = x[:, 0]
+        return int(fs), x
     else:
         fs, x = wavfile.read(file_path)
         if x.ndim > 1:
@@ -691,6 +701,8 @@ def prepare_audio(x, fs, settings=PAPER_SPECTROGRAM):
     if x.ndim > 1:
         x = x[:, 0]
     if not settings.float_audio:
+        if np.issubdtype(x.dtype, np.floating):
+            return int(fs), (x * 32768.0).astype(np.float32)
         return int(fs), x
     if np.issubdtype(x.dtype, np.integer):
         if x.dtype == np.uint8:  # 8-bit WAV files are unsigned
@@ -742,6 +754,11 @@ def spectrogram_image(samples, fs, settings=PAPER_SPECTROGRAM, size=(224, 224)):
 
     low_idx = np.searchsorted(f, settings.cut_low_frequency * 1000)
     high_idx = np.searchsorted(f, settings.cut_high_frequency * 1000)
+    if high_idx <= low_idx:
+        raise ValueError(
+            f"Frequency band {settings.cut_low_frequency}-{settings.cut_high_frequency} kHz "
+            f"contains no FFT bins at {fs} Hz (Nyquist {fs / 2000:.2f} kHz)."
+        )
     gray = np.clip(np.flipud(sxx[low_idx:high_idx, :]), 0, 255).astype(np.uint8)
 
     width, height = settings.image_size or size
@@ -756,6 +773,8 @@ def window_starts(n_samples, fs, settings=PAPER_SPECTROGRAM, start_time=0.0, end
     Returns:
         (starts, samples_per_window): 1-D integer array and the window length in samples.
     """
+    if start_time < 0:
+        raise ValueError("start_time must be non-negative.")
     samples_per_window = round(settings.window_duration * fs)
     hop = round(settings.window_hop * fs)
     first = round(start_time * fs)
